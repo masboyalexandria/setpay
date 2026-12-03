@@ -304,12 +304,19 @@ async function runDemo(sentence: string, settleNow: boolean) {
 
   const settled = await settleInstalment({ plan, guardrails, ledger, executeSwap, transferUsdc, log: jsonLog });
 
-  const payeeAfter: bigint = await publicClient.readContract({
-    address: SEPOLIA_TOKENS.USDC as `0x${string}`,
-    abi: ERC20_ABI,
-    functionName: "balanceOf",
-    args: [resolved.address as `0x${string}`],
-  });
+  // Public RPC reads can lag a block behind the receipt; re-read until the
+  // payment is visible (bounded) so the evidence never prints a stale 0.
+  let payeeAfter: bigint = payeeBefore;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    payeeAfter = await publicClient.readContract({
+      address: SEPOLIA_TOKENS.USDC as `0x${string}`,
+      abi: ERC20_ABI,
+      functionName: "balanceOf",
+      args: [resolved.address as `0x${string}`],
+    });
+    if (payeeAfter > payeeBefore) break;
+    await new Promise((r) => setTimeout(r, 2000));
+  }
 
   evidence.settlement = {
     swapTxHash: settled.swapTxHash,

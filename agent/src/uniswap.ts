@@ -334,8 +334,15 @@ export async function executeSwapViaApi(args: ExecuteSwapArgs): Promise<ExecuteS
   // 4. Build the swap tx; validate before simulation. Data is never modified.
   const tx = await args.client.swap({ quote: quoteRes.quote, signature, permitData: quoteRes.permitData });
   if (!tx.data || tx.data === "0x") throw new RoutingRejection("/swap returned empty calldata — refusing to broadcast");
-  if (!allowlist.includes(tx.to.toLowerCase())) {
-    throw new RoutingRejection(`swap tx targets ${tx.to}, not in router allowlist [${allowlist.join(", ")}] — refusing to broadcast`);
+  // WRAP/UNWRAP transactions legitimately target the WETH contract itself
+  // (deposit/withdraw), verified live 4 Dec 2026: the API's WRAP /swap tx
+  // targets WETH, not the Universal Router. Allow exactly that target, and
+  // only for those routings.
+  const effectiveAllowlist = [...allowlist];
+  if (quoteRes.routing === "WRAP") effectiveAllowlist.push(args.tokenOut.toLowerCase());
+  if (quoteRes.routing === "UNWRAP") effectiveAllowlist.push(args.tokenIn.toLowerCase());
+  if (!effectiveAllowlist.includes(tx.to.toLowerCase())) {
+    throw new RoutingRejection(`swap tx targets ${tx.to}, not in router allowlist [${effectiveAllowlist.join(", ")}] — refusing to broadcast`);
   }
 
   // 5. Simulate with eth_call before broadcasting.

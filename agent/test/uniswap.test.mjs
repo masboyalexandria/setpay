@@ -209,3 +209,26 @@ test("swap() refuses unpaired signature/permitData", async () => {
   await assert.rejects(client.swap({ quote: {}, permitData }), /signature missing/);
   await assert.rejects(client.swap({ quote: {}, signature: "0xsig" }), /permitData missing/);
 });
+test("WRAP routing may target the WETH contract itself (live-verified API behavior)", async () => {
+  const client = fakeClient({ routing: "WRAP", withPermit: false, swapTo: WETH });
+  const chain = fakeChain();
+  const res = await executeSwapViaApi({
+    client,
+    ...chain,
+    tokenIn: "0x0000000000000000000000000000000000000000",
+    tokenOut: WETH,
+    amountIn: 1n,
+    now: () => 1000,
+  });
+  assert.equal(res.routing, "WRAP");
+  assert.deepEqual(chain.order.at(-1), ["broadcast", WETH, "0x3593564cdeadbeef"]);
+});
+
+test("CLASSIC routing targeting WETH still rejects (allowlist stays routing-scoped)", async () => {
+  const client = fakeClient({ routing: "CLASSIC", swapTo: WETH });
+  const chain = fakeChain();
+  await assert.rejects(
+    executeSwapViaApi({ client, ...chain, tokenIn: WETH, tokenOut: USDC, amountIn: 1n, now: () => 1000 }),
+    /not in router allowlist/,
+  );
+});
