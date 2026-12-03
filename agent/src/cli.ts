@@ -27,7 +27,7 @@ import { randomBytes } from "node:crypto";
 import { parseIntent, ParseRejection } from "./parser.js";
 import { createUniswapClient, executeSwapViaApi, SEPOLIA_TOKENS } from "./uniswap.js";
 import { settleInstalment, GuardrailRejection, type PlanTerms } from "./settle.js";
-import { resolvePayeeName, registerEnsV2Name, EnsRejection } from "./ens.js";
+import { resolvePayeeName, registerEnsV2Name, repairEnsV2Resolver, EnsRejection } from "./ens.js";
 import { readPlans, readDuePlanIds, findMatchingPlan, createPlanForIntent, DueDedup, LASNA_RPC, LASNA_CHAIN_ID } from "./plans.js";
 
 const SEPOLIA_RPC = process.env.SEPOLIA_RPC ?? "https://ethereum-sepolia-rpc.publicnode.com";
@@ -356,6 +356,15 @@ async function main() {
       if (!rest[0] || !rest[1]) throw new Error("usage: ens-register <label> <payeeAddress>");
       await cmdEnsRegister(rest[0], rest[1]);
       break;
+    case "ens-repair": {
+      if (!rest[0] || !rest[1]) throw new Error("usage: ens-repair <label> <payeeAddress>");
+      const { account, publicClient, walletClient } = sepoliaClients();
+      const repaired = await repairEnsV2Resolver({ label: rest[0], owner: account.address, payeeAddress: rest[1], publicClient, walletClient, log: jsonLog });
+      console.log(JSON.stringify(repaired, null, 2));
+      const resolved = await resolvePayeeName(`${rest[0]}.eth`, publicClient);
+      console.log(`resolve check: ${resolved.name} -> ${resolved.address} (via ${resolved.via})`);
+      break;
+    }
     case "plans":
       await cmdPlans();
       break;

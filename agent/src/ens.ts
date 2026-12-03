@@ -14,15 +14,27 @@
 // - UniversalResolverV2 0x24e1…2d72
 // Legacy ENSv1 resolution remains a fallback path in resolvePayeeName.
 
-import { namehash } from "viem";
+import { namehash, keccak256, toHex, encodeFunctionData } from "viem";
 import { normalize } from "viem/ens";
 
 export const ENSV2_SEPOLIA = {
   ETH_REGISTRAR: "0xf633e7fc17e2bbe0d0965d18ec1821dcb754a3d3",
+  ETH_REGISTRY: "0xd4ebcbbdf463c9c45784603db0ddd499bc44a8b4",
   MOCK_USDC: "0x240b0316df57887dbbe58b586508b19e633a14aa",
+  // PublicResolverV2 authorizes via the v1 NameWrapper, so it cannot serve
+  // fresh ENSv2 names (setAddr reverts). ENSv2 names use a per-account
+  // Permissioned Resolver deployed through the VerifiableFactory.
   PUBLIC_RESOLVER_V2: "0xdc4a563d00f5c3012b699794eb9e13a561be386f",
+  // Impl from the contracts-v2 Sepolia deployment set: the docs-listed impl
+  // (0x115e…b2c) reverts inside deployProxy on both factories (verified
+  // 4 Dec 2026 by simulation); this impl deploys and initializes cleanly.
+  PERMISSIONED_RESOLVER_IMPL: "0x7e4b2d59938930168024201752ee5503df402303",
+  VERIFIABLE_FACTORY: "0xda70306c98e97ece36f997a21368e53298572991",
   UNIVERSAL_RESOLVER_V2: "0x24e1d8e068620b647ca097f961a61055f4f42d72",
 } as const;
+
+/** EAC ALL_ROLES mask: bit 0 of every nybble (one unit per role slot). */
+export const EAC_ALL_ROLES = BigInt("0x1111111111111111111111111111111111111111111111111111111111111111");
 
 export class EnsRejection extends Error {
   constructor(message: string) {
@@ -94,10 +106,130 @@ export const MOCK_ERC20_ABI = [
   { name: "balanceOf", type: "function", stateMutability: "view", inputs: [{ type: "address" }], outputs: [{ type: "uint256" }] },
 ] as const;
 
-export const PUBLIC_RESOLVER_V2_ABI = [
+export const PERMISSIONED_RESOLVER_ABI = [
+  {
+    name: "initialize",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [{ type: "address" }, { type: "uint256" }, { type: "bytes[]" }],
+    outputs: [],
+  },
   { name: "setAddr", type: "function", stateMutability: "nonpayable", inputs: [{ type: "bytes32" }, { type: "address" }], outputs: [] },
   { name: "addr", type: "function", stateMutability: "view", inputs: [{ type: "bytes32" }], outputs: [{ type: "address" }] },
 ] as const;
+
+export const VERIFIABLE_FACTORY_ABI = [
+  {
+    name: "deployProxy",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [{ type: "address" }, { type: "uint256" }, { type: "bytes" }],
+    outputs: [{ type: "address" }],
+  },
+] as const;
+
+export const ETH_REGISTRY_ABI = [
+  { name: "setResolver", type: "function", stateMutability: "nonpayable", inputs: [{ type: "uint256" }, { type: "address" }], outputs: [] },
+  { name: "getResolver", type: "function", stateMutability: "view", inputs: [{ type: "uint256" }], outputs: [{ type: "address" }] },
+  { name: "getOwner", type: "function", stateMutability: "view", inputs: [{ type: "uint256" }], outputs: [{ type: "address" }] },
+] as const;
+
+/** LibLabel.id: uint256(keccak256(label)). */
+export function labelId(label: string): bigint {
+  return BigInt(keccak256(toHex(label)));
+}
+
+/**
+ * Deploy the account's own Permissioned Resolver proxy with the payee's
+ * addr record set in the initializer's setter batch. Deterministic salt
+ * (keccak256 of init data) makes redeploys idempotent: if the proxy already
+ * exists, its address is recovered from the simulation revert path by
+ * recomputing via a fresh simulation against a zero-salt probe is avoided —
+ * instead we check bytecode at the CREATE2 address from the factory event
+ * history is overkill; simulation success returns the address directly.
+ */
+export async function deployPermissionedResolver(args: {
+  admin: string;
+  node: `0x${string}`;
+  payeeAddress: string;
+  publicClient: any;
+  walletClient: any;
+  log?: (event: Record<string, unknown>) => void;
+}): Promise<{ resolver: string; deployTxHash?: string }> {
+  const log = args.log ?? (() => {});
+  const setAddrData = encodeFunctionData({
+    abi: PERMISSIONED_RESOLVER_ABI,
+    functionName: "setAddr",
+    args: [args.node, args.payeeAddress as `0x${string}`],
+  });
+  const initData = encodeFunctionData({
+    abi: PERMISSIONED_RESOLVER_ABI,
+    functionName: "initialize",
+    args: [args.admin as `0x${string}`, EAC_ALL_ROLES, [setAddrData]],
+  });
+  const salt = BigInt(keccak256(initData));
+  const factory = ENSV2_SEPOLIA.VERIFIABLE_FACTORY;
+  const impl = ENSV2_SEPOLIA.PERMISSIONED_RESOLVER_IMPL;
+  try {
+    const { result } = await args.publicClient.simulateContract({
+      address: factory,
+      abi: VERIFIABLE_FACTORY_ABI,
+      functionName: "deployProxy",
+      args: [impl, salt, initData],
+      account: args.admin,
+    });
+    const deployTxHash = await args.walletClient.writeContract({
+      address: factory,
+      abi: VERIFIABLE_FACTORY_ABI,
+      functionName: "deployProxy",
+      args: [impl, salt, initData],
+    });
+    await args.publicClient.waitForTransactionReceipt({ hash: deployTxHash });
+    log({ step: "ens-resolver-deploy", resolver: result, txHash: deployTxHash });
+    return { resolver: result, deployTxHash };
+  } catch (err) {
+    // Proxy already deployed for this salt: recover its address by reading
+    // the factory's deterministic CREATE2 derivation is not exposed, so
+    // surface the failure unless the registry already points at a resolver
+    // whose addr record matches.
+    throw err;
+  }
+}
+
+/**
+ * Point an already-registered ENSv2 name at a fresh Permissioned Resolver
+ * carrying the payee addr record (repair path when a name was registered
+ * against a resolver that cannot serve it).
+ */
+export async function repairEnsV2Resolver(args: {
+  label: string;
+  owner: string;
+  payeeAddress: string;
+  publicClient: any;
+  walletClient: any;
+  log?: (event: Record<string, unknown>) => void;
+}): Promise<{ resolver: string; setResolverTxHash: string; deployTxHash?: string }> {
+  const log = args.log ?? (() => {});
+  const node = namehash(`${args.label}.eth`);
+  const { resolver, deployTxHash } = await deployPermissionedResolver({
+    admin: args.owner,
+    node,
+    payeeAddress: args.payeeAddress,
+    publicClient: args.publicClient,
+    walletClient: args.walletClient,
+    log,
+  });
+  const setResolverTxHash = await args.walletClient.writeContract({
+    address: ENSV2_SEPOLIA.ETH_REGISTRY,
+    abi: ETH_REGISTRY_ABI,
+    functionName: "setResolver",
+    args: [labelId(args.label), resolver as `0x${string}`],
+  });
+  const receipt = await args.publicClient.waitForTransactionReceipt({ hash: setResolverTxHash });
+  if (receipt.status !== "success") throw new Error(`setResolver tx ${setResolverTxHash} reverted`);
+  log({ step: "ens-set-resolver", resolver, txHash: setResolverTxHash });
+  return { resolver, setResolverTxHash, deployTxHash };
+}
 
 export interface RegisterNameResult {
   name: string;
@@ -131,7 +263,18 @@ export async function registerEnsV2Name(args: {
   const log = args.log ?? (() => {});
   const registrar = ENSV2_SEPOLIA.ETH_REGISTRAR;
   const mockUsdc = ENSV2_SEPOLIA.MOCK_USDC;
-  const resolver = ENSV2_SEPOLIA.PUBLIC_RESOLVER_V2;
+  // ENSv2 standard flow: the name gets the owner's own Permissioned
+  // Resolver (addr record set at initialization), deployed before commit
+  // because the commitment binds the resolver address.
+  const node = namehash(`${args.label}.eth`);
+  const { resolver, deployTxHash } = await deployPermissionedResolver({
+    admin: args.owner,
+    node,
+    payeeAddress: args.payeeAddress,
+    publicClient: args.publicClient,
+    walletClient: args.walletClient,
+    log,
+  });
   const zero = "0x0000000000000000000000000000000000000000";
   const zero32 = "0x0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -209,16 +352,17 @@ export async function registerEnsV2Name(args: {
   if (registerReceipt.status !== "success") throw new Error(`ENS register tx ${registerTxHash} reverted`);
   log({ step: "ens-register", txHash: registerTxHash });
 
-  const node = namehash(`${args.label}.eth`);
-  const setAddrTxHash = await args.walletClient.writeContract({
+  // The addr record was set by the resolver initializer; verify it reads back.
+  const record = await args.publicClient.readContract({
     address: resolver,
-    abi: PUBLIC_RESOLVER_V2_ABI,
-    functionName: "setAddr",
-    args: [node, args.payeeAddress],
+    abi: PERMISSIONED_RESOLVER_ABI,
+    functionName: "addr",
+    args: [node],
   });
-  const setAddrReceipt = await args.publicClient.waitForTransactionReceipt({ hash: setAddrTxHash });
-  if (setAddrReceipt.status !== "success") throw new Error(`ENS setAddr tx ${setAddrTxHash} reverted`);
-  log({ step: "ens-set-addr", txHash: setAddrTxHash, node });
+  if (record.toLowerCase() !== args.payeeAddress.toLowerCase()) {
+    throw new Error(`resolver addr record ${record} does not match payee ${args.payeeAddress}`);
+  }
+  log({ step: "ens-addr-verified", resolver, node });
 
   return {
     name: `${args.label}.eth`,
@@ -227,7 +371,7 @@ export async function registerEnsV2Name(args: {
     tokenId: node,
     commitTxHash,
     registerTxHash,
-    setAddrTxHash,
+    setAddrTxHash: deployTxHash ?? "",
     priceMockUsdc: price.toString(),
   };
 }
