@@ -5,8 +5,8 @@
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test test/*.test.mjs",
-    "demo": "node dist/cli.js demo"
+    "test": "tsc -p tsconfig.json && node --test \"test/*.test.mjs\"",
+    "demo": "tsc -p tsconfig.json && node dist/cli.js demo"
   },
   "dependencies": {
     "viem": "^2.39.0"
@@ -14,5 +14,8 @@
   "devDependencies": {
     "typescript": "^5.7.0",
     "@types/node": "^22.0.0"
+  },
+  "bin": {
+    "setpay-agent": "dist/cli.js"
   }
 }
