@@ -236,7 +236,10 @@ async function runDemo(sentence: string, settleNow: boolean) {
     payments: intent.payments,
     paymentsDone: 0,
     tokenIn: SEPOLIA_TOKENS.WETH,
-    amountInPerInstalment: 10_000_000_000_000n, // 0.00001 WETH — tiny by design (testnet pool)
+    // 0.000002 WETH per instalment (quotes ~748 USDC testnet, impact 0.61%):
+    // tiny by design — Sepolia pool prices are testnet artifacts, and the
+    // agent's Sepolia ETH must stretch across demo/video runs.
+    amountInPerInstalment: BigInt(process.env.AGENT_AMOUNT_IN_WEI ?? "2000000000000"),
   };
   const guardrails = { dailyCapUsdc, killSwitch: process.env.SETPAY_KILL_SWITCH === "1" };
   const ledger = { spentTodayUsdc: 0n, paidUnderPlanUsdc: 0n };
