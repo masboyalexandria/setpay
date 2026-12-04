@@ -10,6 +10,21 @@ has to remember to press a button: a Reactive Smart Contract wakes itself up
 on schedule and pays, every time, until the plan finishes — at which point it
 switches itself off.
 
+## Judge quick links
+
+| | |
+| --- | --- |
+| 🎬 Demo video (2:26) | https://www.youtube.com/watch?v=2OfS4bA7v3Y |
+| 🏆 DoraHacks submission | https://dorahacks.io/build/52088 — track "Set It and Forget It" |
+| 🧪 Tests | 22 passing (15 V1 + 7 V2) — run `forge test` |
+| ⛓️ Live proof | A real plan paid 3 instalments autonomously, then the scheduler unsubscribed itself — full transaction trail in [Deployment (live)](#deployment-live) |
+
+Live contracts (all four verified on Sourcify, exact match):
+
+- **SetPayVault** (Lasna, plan registry): `0x46Bcf7E15420B3D3336B8a2257708d0953817CF6` — [Lasna explorer](https://lasna.reactscan.net/address/0x46Bcf7E15420B3D3336B8a2257708d0953817CF6)
+- **SetPaySchedulerV2** (Lasna, live): `0x77404b64517faecCf332daFB22e5546C6A407213` — [Lasna explorer](https://lasna.reactscan.net/address/0x77404b64517faecCf332daFB22e5546C6A407213)
+- **SetPayPayout** (Ethereum Sepolia, live): `0x2424639753F73b56781127522Cf8b61F0905d03c` — [Sepolia Etherscan](https://sepolia.etherscan.io/address/0x2424639753F73b56781127522Cf8b61F0905d03c)
+
 Subscriptions, rent splits, salary drips, allowance for a kid, dollar-cost
 averaging into a savings pot: all of them are "remember to pay X every Y" —
 exactly the kind of chore that should be set once and forgotten.
