@@ -16,12 +16,11 @@
 //    outcome, the Uniswap routing/price-impact, the Sepolia tx hashes
 //    and the settlement result hash, so a refusal is as auditable as a
 //    payment.
-// 3. HTS receipt token (SPRC): one receipt-token transfer per completed
-//    settlement. The token create needs ~21 testnet HBAR (fee $1.00 at
-//    the testnet rate) and is blocked pending a faucet top-up (operator
-//    balance 2.63 HBAR at integration time). The transfer function is
-//    fully implemented and env-gated: with HEDERA_RECEIPT_TOKEN_ID unset
-//    it returns a typed "not-configured" result and touches no network.
+// 3. HTS receipt token (SPRC, 0.0.11732424): one receipt-token transfer
+//    per completed settlement (5 USDC → 500 units = 5.00 SPRC). The
+//    token was created 5 Dec 2026 after the faucet top-up; the transfer
+//    stays env-gated — with no token id configured it returns a typed
+//    "not-configured" result and touches no network.
 //
 // Failure isolation is the contract of this module: a Hedera failure
 // NEVER blocks or reverses a Sepolia settlement. Every public entry
@@ -56,11 +55,19 @@ export const HEDERA_HASHIO_RPC = "https://testnet.hashio.io/api";
 export const HEDERA_MIRROR = "https://testnet.mirrornode.hedera.com";
 export const HEDERA_OPERATOR_ID = "0.0.11716800";
 export const HEDERA_OPERATOR_EVM = "0xDa73D520b61D41629ae133F4cf0C1d563eD85123";
-/** InstalmentTrigger: schedules ping() via HSS scheduleCall (HIP-1215). */
-export const HEDERA_TRIGGER_CONTRACT = "0x301c3004a06DF8ACCE661cfb39CdE7B4aCA6D567";
-export const HEDERA_TRIGGER_CONTRACT_ID = "0.0.11730879";
+/** InstalmentTrigger V2 (owner + HTS-precompile withdraw, owner-only
+ * scheduling): schedules ping() via HSS scheduleCall (HIP-1215).
+ * Deployed 5 Dec 2026, tx 0xcbfd2787…; withdraw proven live
+ * (tx 0x0202bc5b…, 2.0 → 1.5 HBAR). The V1 spike contract
+ * 0x301c…D567 (0.0.11730879) remains as spike evidence only. */
+export const HEDERA_TRIGGER_CONTRACT = "0xaBA7e25Cf4511064B150c29850E44dB3d95C2a22";
+export const HEDERA_TRIGGER_CONTRACT_ID = "0.0.11732472";
 /** HCS decision-audit topic (admin + submit key = operator). */
 export const HEDERA_AUDIT_TOPIC_ID = "0.0.11730908";
+/** SPRC receipt token (HTS): created 5 Dec 2026, tx
+ * 0.0.11716800@1796407211.343600789; payee associated + 2,500 units
+ * (25.00 SPRC) transferred, mirror-verified. */
+export const HEDERA_RECEIPT_TOKEN_ID = "0.0.11732424";
 /** Hedera payee account created in the spike; receives SPRC receipts. */
 export const HEDERA_PAYEE_ACCOUNT_ID = "0.0.11730938";
 
@@ -160,7 +167,7 @@ export interface HederaDeps {
   topicId: string;
   operatorId: string;
   payeeAccountId: string;
-  /** SPRC token id; unset = HTS leg not configured (blocked on faucet top-up). */
+  /** SPRC token id; unset = receipt transfers disabled (typed not-configured). */
   receiptTokenId?: string;
   log?: (event: Record<string, unknown>) => void;
   now?: () => number;
@@ -360,7 +367,7 @@ export async function scheduleInstalmentTrigger(args: {
 }
 
 // ---------------------------------------------------------------------------
-// HTS receipt token (env-gated OFF until the token exists)
+// HTS receipt token (SPRC 0.0.11732424; env-gated, default ON)
 // ---------------------------------------------------------------------------
 
 export type ReceiptTransferResult =
@@ -374,10 +381,8 @@ export type ReceiptTransferResult =
  *
  * Fully implemented against the SDK client, but gated: with no token id
  * configured it returns the typed "not-configured" result WITHOUT any
- * network call. Token creation (~21 testnet HBAR) is deliberately not
- * attempted here — it is a one-time, balance-guarded setup step
- * (hedera-spike/leg3b-token.mjs) that runs after the faucet top-up;
- * checkpoint 6 Dec 12:00 WITA.
+ * network call. Token creation was a one-time, balance-guarded setup
+ * step (hedera-spike/leg3b-token.mjs, run 5 Dec 2026 → 0.0.11732424).
  */
 export async function transferReceiptToken(args: {
   sdk: HederaSdkClient;
@@ -391,7 +396,7 @@ export async function transferReceiptToken(args: {
   const log = args.log ?? (() => {});
   if (!args.tokenId) {
     const reason =
-      "HEDERA_RECEIPT_TOKEN_ID unset — SPRC token not created yet (token create ≈21 testnet HBAR, blocked pending faucet top-up; checkpoint 6 Dec 12:00 WITA)";
+      "no SPRC receipt token configured (HEDERA_RECEIPT_TOKEN_ID empty) — receipt transfer skipped";
     log({ event: "hedera-receipt-not-configured", reason });
     return { status: "not-configured", reason };
   }
@@ -428,7 +433,7 @@ export type HederaAuditHook = (input: HederaAuditInput) => Promise<HederaRecord>
 /**
  * Build the executor's audit hook. On every decision it publishes the
  * HCS audit message; on a completed settlement it also attempts the
- * SPRC receipt transfer (not-configured until the token exists). Every
+ * SPRC receipt transfer (default token 0.0.11732424). Every
  * failure is caught, logged, and folded into the returned record's
  * `errors` — the hook itself never throws, so a Hedera outage can never
  * block, delay past its own call, or reverse a Sepolia settlement.
@@ -551,7 +556,7 @@ export async function readHederaStatus(args: {
     receiptTokenId: args.receiptTokenId ?? null,
     receiptStatus: args.receiptTokenId
       ? "configured"
-      : "not-configured (SPRC token create ≈21 HBAR pending faucet top-up; checkpoint 6 Dec 12:00 WITA)",
+      : "not-configured (no SPRC token id configured)",
   };
 }
 
@@ -647,9 +652,9 @@ export interface HederaEnvConfig {
 }
 
 /**
- * SETPAY_HEDERA=1 enables the leg. Everything else has spike-proven
- * testnet defaults; HEDERA_RECEIPT_TOKEN_ID stays unset until the SPRC
- * token is created after the faucet top-up.
+ * SETPAY_HEDERA=1 enables the leg. Everything else has live-proven
+ * testnet defaults, including the SPRC receipt token (0.0.11732424);
+ * set HEDERA_RECEIPT_TOKEN_ID="" to disable receipt transfers.
  */
 export function hederaConfigFromEnv(env: NodeJS.ProcessEnv = process.env): HederaEnvConfig {
   return {
@@ -657,7 +662,7 @@ export function hederaConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Heder
     topicId: env.HEDERA_AUDIT_TOPIC_ID ?? HEDERA_AUDIT_TOPIC_ID,
     operatorId: env.HEDERA_OPERATOR_ID ?? HEDERA_OPERATOR_ID,
     payeeAccountId: env.HEDERA_PAYEE_ACCOUNT_ID ?? HEDERA_PAYEE_ACCOUNT_ID,
-    receiptTokenId: env.HEDERA_RECEIPT_TOKEN_ID || undefined,
+    receiptTokenId: env.HEDERA_RECEIPT_TOKEN_ID === undefined ? HEDERA_RECEIPT_TOKEN_ID : env.HEDERA_RECEIPT_TOKEN_ID || undefined,
     contractAddress: env.HEDERA_TRIGGER_CONTRACT ?? HEDERA_TRIGGER_CONTRACT,
     rpcUrl: env.HEDERA_RPC ?? HEDERA_HASHIO_RPC,
     mirrorBase: env.HEDERA_MIRROR ?? HEDERA_MIRROR,

@@ -43,6 +43,7 @@ paid are exact.
 | Instalment #3 payment (payee 10 → 15 USDC) | [`0x2bf95538…e5`](https://sepolia.etherscan.io/tx/0x2bf955381f7a825c4f27051a85760382d223f2b2ec654592dac283f9e70303e5) |
 | Watch instalment swap (autonomous, 5 Dec) | [`0xb6ce24db…191`](https://sepolia.etherscan.io/tx/0xb6ce24dba91add8d2be3e44987eeb896221c46322f3b60a4fb81550c6deb2191) |
 | Watch instalment payment (payee 15 → 20 USDC) | [`0x76870cf5…a8a`](https://sepolia.etherscan.io/tx/0x76870cf593ea1e2f2ebd474efee15fc30e0f7354e7739105912f0791aea4578a) |
+| Hedera-triggered instalment (plan 3, payee 20 → 26 USDC) | swap [`0x2da09041…f3`](https://sepolia.etherscan.io/tx/0x2da09041a6133ea6f6730bbca8f9aa2446c79c21e9ce99d4fb71355ab9b1b4f3), pay [`0x21d8f5ff…cd`](https://sepolia.etherscan.io/tx/0x21d8f5ff9ef69af79b30caacf0a171ae1d1fd949b288cc85941001f1a94e9cd) — HSS schedule [`0.0.11732492`](https://hashscan.io/testnet/schedule/0.0.11732492), HCS seq 3, SPRC receipt 600 units (see Hedera proof table) |
 | ENSv2 registration of `setpaydemo.eth` | [`0xccaa7329…ce1`](https://sepolia.etherscan.io/tx/0xccaa7329c3bd260270715dcf7a40a83de9b30e38bad38ab1423b4b6c20a8fce1) |
 | Plan #2 created by the agent (Lasna) | [`0xc1c49303…f2`](https://lasna.reactscan.net/tx/0xc1c4930334de2da27bf17b424439ae08571351c2ef15c82bec744bc129182cf2) |
 
@@ -62,7 +63,7 @@ double-pay on the following poll. Full hashes and the build evidence trail are i
 | --- | --- | --- |
 | Where | `src/`, `script/`, `test/` | `agent/` (TypeScript/Node) |
 | What | On-chain substrate: `SetPayVault` plan registry + escrow on Lasna, `SetPaySchedulerV2` Reactive Cron100 callbacks, `SetPayPayout` Sepolia float | Intent parser (EN/ID), ENSv2 pay-by-name, plan discovery + persistent plan registry, due watcher, guardrailed settlement executor, Uniswap API settlement, CLI |
-| Proof | Demo plan #1 ran to completion unattended (below) | Tx table above; 109/109 agent unit tests, 22/22 contract tests |
+| Proof | Demo plan #1 ran to completion unattended (below) | Tx table above; 121/121 agent unit tests, 30/30 contract tests |
 | Changed? | Contracts unchanged by the event work | All of `agent/` is event work |
 
 ### Architecture
@@ -224,21 +225,24 @@ payment is refused.
 ### Hedera leg — scheduled trigger + decision audit trail (Smartest DeFi Agent)
 
 Hedera is integrated into the agent runtime (`agent/src/hedera.ts`,
-enabled with `SETPAY_HEDERA=1`) in two load-bearing roles, plus a third
-that is code-ready and gated on testnet funding. Evidence trail:
+enabled with `SETPAY_HEDERA=1`) in three load-bearing roles, all proven
+live on Hedera testnet. Evidence trail:
 [`docs/HEDERA-SPIKE.md`](docs/HEDERA-SPIKE.md).
 
 - **HSS Schedule Service (HIP-1215) is the instalment trigger.** On plan
   creation the agent schedules the instalment-0 trigger through the
   `InstalmentTrigger` contract
-  ([`0x301c3004…D567`](https://hashscan.io/testnet/contract/0.0.11730879)),
-  which calls `scheduleCall` on the HSS system contract `0x16b`; Hedera
-  executes the scheduled `ping()` at the due second with the contract as
-  payer — the due-time is held on-chain, no off-chain keeper remembers
-  it. The agent watches the due event and runs its guardrailed Sepolia
-  settlement. Proven in the spike: schedule
-  [`0.0.11730884`](https://hashscan.io/testnet/schedule/0.0.11730884)
-  executed at the exact scheduled second (`dueCount` 0 → 1).
+  ([`0xaBA7e25C…2a22`](https://hashscan.io/testnet/contract/0.0.11732472),
+  V2: owner-only scheduling + owner withdraw of the execution float via
+  the HTS precompile — plain value CALLs revert on Hedera, verified
+  live), which calls `scheduleCall` on the HSS system contract `0x16b`;
+  Hedera executes the scheduled `ping()` at the due second with the
+  contract as payer — the due-time is held on-chain, no off-chain keeper
+  remembers it. The agent watches the due event and runs its guardrailed
+  Sepolia settlement. Proven end to end on plan 3: schedule
+  [`0.0.11732492`](https://hashscan.io/testnet/schedule/0.0.11732492)
+  executed at the exact scheduled second, then the watcher settled the
+  instalment on Sepolia.
 - **HCS is the public decision audit trail.** Every instalment decision
   the executor reaches — completed **or guardrail-refused** — is
   published as one consensus message on topic
@@ -260,15 +264,15 @@ that is code-ready and gated on testnet funding. Evidence trail:
   refusal to HCS) on any breach. Ambiguous failures are reconciled
   against receipts/payee balance before any retry, and a retry only
   re-runs the payment leg, never the swap.
-- **HTS receipt token (code-ready, not yet live — stated plainly):** the
-  SPRC receipt transfer (one per completed settlement) is implemented
-  and env-gated OFF (`HEDERA_RECEIPT_TOKEN_ID` unset → typed
-  `not-configured` result, no network call). The payee account
-  `0.0.11730938` exists; token creation needs ~21 testnet HBAR (fee
-  $1.00 at the testnet rate) and waits on a faucet top-up. Checkpoint:
-  6 Dec 12:00 WITA — if the balance is still below ~22 HBAR, Hedera is
-  not selected as a partner prize and the submission stands on
-  Uniswap + ENS. This section will carry the token ID when it lands.
+- **HTS receipt token (SPRC, live):** token
+  [`0.0.11732424`](https://hashscan.io/testnet/token/0.0.11732424)
+  ("SetPay Instalment Receipt", 2 decimals, treasury = operator).
+  Every completed settlement transfers receipt units to the payee's
+  Hedera account `0.0.11730938` (5 USDC → 500 units = 5.00 SPRC),
+  alongside the Sepolia payment. The transfer stays env-gated
+  (`HEDERA_RECEIPT_TOKEN_ID=""` disables it with a typed
+  `not-configured` result and no network call). Proven on plan 3:
+  600 units for the 6 USDC instalment, payee balance 2,500 → 3,100.
 
 #### Hedera live proof (testnet, mirror-verified)
 
@@ -279,12 +283,15 @@ that is code-ready and gated on testnet funding. Evidence trail:
 | HCS audit seq 1 (spike) | demo-run-3 decision record, tx [`0.0.11716800@1796399794.541371948`](https://hashscan.io/testnet/transaction/0.0.11716800@1796399794.541371948) |
 | HCS audit seq 2 (integrated code path, 5 Dec) | watcher instalment (plan 2 #0): WRAP `0x6daa4546…`, swap `0xb6ce24db…` (CLASSIC, price impact 1.92), pay `0x76870cf5…`, result hash `0x37c34392…`, payee 15 → 20 USDC — tx [`0.0.11716800@1796404564.730113233`](https://hashscan.io/testnet/transaction/0.0.11716800@1796404564.730113233), consensus `1796404569.677113065`, read back and content-verified via mirror node |
 | Integrated HSS schedule (5 Dec) | schedule [`0.0.11732357`](https://hashscan.io/testnet/schedule/0.0.11732357) created through the integrated `hedera-schedule` code path for plan 2 instalment 1 (create tx [`0x2ad13f65…49c`](https://hashscan.io/testnet/transaction/0x2ad13f65f4c266fdec9648e4782bdf260f83d348e8445d06f92251dbe48dc49c), 2.5834 HBAR operator); executed at consensus `1796407036.053146104` — the exact scheduled second; `dueCount` 1 → 2, payer = trigger contract. Mirror-verified |
-| HTS receipt token (SPRC) | **not yet created, recorded honestly:** TokenCreate ≈20.7 HBAR at testnet rates; operator holds 10.03 HBAR after the integrated schedule. Code path implemented and env-gated (`HEDERA_RECEIPT_TOKEN_ID`); one more faucet top-up unblocks it |
+| Trigger V2 + owner withdraw (5 Dec) | [`0xaBA7e25C…2a22`](https://hashscan.io/testnet/contract/0.0.11732472) deployed (tx [`0xcbfd2787…055`](https://hashscan.io/testnet/transaction/0xcbfd27876ff2f1268750506dbb3a9cfc159c51a1510929e979fd60db287dd055)); withdraw 0.5 HBAR proven live (tx [`0x0202bc5b…de`](https://hashscan.io/testnet/transaction/0x0202bc5b2ba4335384d4cc75a8085bdc5dff01e1ea6691c4f19b4be38e6475de), contract 2.0 → 1.5 HBAR) via HTS `cryptoTransfer` — plain value CALLs revert on Hedera (probed live) |
+| HTS receipt token SPRC (5 Dec) | token [`0.0.11732424`](https://hashscan.io/testnet/token/0.0.11732424) created (tx [`0.0.11716800@1796407211.343600789`](https://hashscan.io/testnet/transaction/0.0.11716800@1796407211.343600789)); payee `0.0.11730938` associated + 2,500 units transferred; mirror-verified (symbol SPRC, 2 decimals) |
+| Full integrated loop, plan 3 (5 Dec) | plan-create scheduled HSS [`0.0.11732492`](https://hashscan.io/testnet/schedule/0.0.11732492) on V2 (create tx `0xf3da8284…`); executed at consensus `1796407748.026148420` = exact scheduled second, payer = V2 contract, `dueCount` 0 → 1. Watcher settled 6 USDC on Sepolia: swap [`0x2da09041…`](https://sepolia.etherscan.io/tx/0x2da09041a6133ea6f6730bbca8f9aa2446c79c21e9ce99d4fb71355ab9b1b4f3) (CLASSIC, price impact 1.89), pay [`0x21d8f5ff…`](https://sepolia.etherscan.io/tx/0x21d8f5ff9ef69af79b30caacf0a171ae1d1fd949b288cc85941001f1a94e9cd), payee 20 → 26 USDC, result hash `0xfdc84812…`. HCS audit seq 3 (tx [`0.0.11716800@1796407676.620258440`](https://hashscan.io/testnet/transaction/0.0.11716800@1796407676.620258440), content mirror-verified). SPRC receipt 600 units (tx [`0.0.11716800@1796407680.778423204`](https://hashscan.io/testnet/transaction/0.0.11716800@1796407680.778423204)), payee 2,500 → 3,100 |
 
 Per-instalment Hedera cost at testnet rates (measured): HCS audit
 ≈0.015 HBAR; HSS schedule-create 2.5702 HBAR (operator) + execution
-≈0.12 HBAR (trigger contract); SPRC transfer ≈0.02 HBAR once the token
-exists. One plan = 1 schedule + N audit messages + N receipt transfers.
+≈0.12 HBAR (trigger contract); SPRC transfer ≈0.02 HBAR. One plan =
+1 schedule + N audit messages + N receipt transfers. Token creation was
+a one-time ≈22.4 HBAR (create + associate + first transfer).
 
 ### Run it
 
@@ -293,8 +300,8 @@ tests, Foundry. Everything below runs from a fresh clone.
 
 ```bash
 # 1. Tests — no keys, no network (injected clients)
-cd agent && npm install && npm test        # 109 tests
-cd .. && forge test                        # 22 contract tests
+cd agent && npm install && npm test        # 121 tests
+cd .. && forge test                        # 30 contract tests
 
 # 2. Parse a sentence — no keys needed
 cd agent && npm run build
@@ -444,7 +451,7 @@ agent/                  SetPay Agent (ETHGlobal event work, TypeScript)
   src/uniswap.ts        Uniswap API client + swap execution
   src/settle.ts         guardrailed settlement executor
   src/cli.ts            parse / ens-resolve / plans / quote / demo / watch
-  test/                 109 unit tests (no network, injected clients)
+  test/                 121 unit tests (no network, injected clients)
   deployments.sepolia.json  verified Sepolia addresses + sources
 docs/                   BUILD-SPEC.md, BUILD-LOG.md, PITCH.md (plan + evidence)
 FEEDBACK.md             Uniswap API feedback (required for the Uniswap prize)

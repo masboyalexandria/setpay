@@ -8,6 +8,7 @@
 //   CLI shows before any plan is created. The parser never touches keys.
 
 import { parseUnits } from "viem";
+import { normalize } from "viem/ens";
 
 export interface ParsedIntent {
   /** 0x address when the payee was given as an address or found in the registry. */
@@ -109,7 +110,24 @@ function parsePayee(
     if (h.length !== 42) reject(`alamat tidak valid: ${h} (harus 0x + 40 karakter hex)`);
   }
   const addresses = [...new Set(hexLike.map((h) => h.toLowerCase()))];
-  const names = [...new Set([...lower.matchAll(/\b([a-z0-9][a-z0-9-]*\.eth)\b/g)].map((m) => m[1]))];
+  // ENS names: multi-label dotted names (subnames like
+  // agent.setpaydemo.eth, DNS names like budi.xyz). The final label
+  // must be alphabetic with ≥2 chars so decimals ("5.5") and version
+  // strings never parse as names. ENSIP-15 normalization decides
+  // validity; an invalid candidate is an explicit rejection.
+  const rawNames = [...lower.matchAll(/\b([a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+)\b/g)].map((m) => m[1]);
+  const names: string[] = [];
+  for (const raw of new Set(rawNames)) {
+    const labels = raw.split(".");
+    const tld = labels[labels.length - 1];
+    if (!/^[a-z]{2,}$/.test(tld)) continue;
+    if (labels.some((l) => l.startsWith("-") || l.endsWith("-"))) continue;
+    try {
+      names.push(normalize(raw));
+    } catch {
+      reject(`nama tidak valid menurut ENSIP-15: ${raw}`);
+    }
+  }
 
   const registryHits = Object.keys(registry).filter((name) =>
     new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text),

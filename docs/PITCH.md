@@ -199,7 +199,7 @@ testnet only.
 - 5 Uniswap API executions on Sepolia: 4 `CLASSIC` swaps + 1 `WRAP`
 - Latencies: `/check_approval` 142–749 ms · `/quote` 477–1,132 ms ·
   `/swap` ~211 ms
-- Tests: 76/76 agent unit tests · 22/22 contract tests
+- Tests: 121/121 agent unit tests · 30/30 contract tests
 - Instalment funding: 0.000002 WETH (testnet price artifact:
   0.00001 WETH ≈ 3,825 USDC)
 - `setpaydemo.eth` registered on ENSv2 Sepolia, resolves to the payee

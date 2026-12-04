@@ -343,6 +343,8 @@ export interface SettlementRecord {
   payee: string;
   payeeName?: string | null;
   resolvedVia?: string;
+  /** Resolver address the UR returned at settlement-time resolution. */
+  resolvedResolver?: string;
   wrapTxHash?: string;
   swapTxHash?: string;
   payTxHash?: string;
@@ -610,7 +612,7 @@ export interface ExecuteDueArgs {
   requireDue?: boolean;
   now?: () => number;
   /** ENS resolver (real: resolvePayeeName). Required when plan.payeeName is set. */
-  resolveEns?: (name: string) => Promise<{ address: string; via: string }>;
+  resolveEns?: (name: string) => Promise<{ address: string; via: string; resolver?: string }>;
   /** Injected Uniswap + chain clients (real: createUniswapClient + viem clients). */
   uniswap: { client: UniswapClient; account: any; publicClient: any; walletClient: any };
   /** Swap executor override for tests; default executeSwapViaApi. */
@@ -1038,13 +1040,14 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
   //    (no quote, no signature, no broadcast) and rethrows.
   let payee = plan.payee;
   let resolvedVia: string | undefined;
+  let resolvedResolver: string | undefined;
   let payTo = args.payTo ?? payee;
   try {
     if (plan.payeeName) {
       if (!args.resolveEns) {
         throw new GuardrailRejection("ENS_RESOLUTION_FAILED", `plan payee is ENS name ${plan.payeeName} but no ENS resolver was injected`);
       }
-      let resolved: { address: string; via: string };
+      let resolved: { address: string; via: string; resolver?: string };
       try {
         resolved = await args.resolveEns(plan.payeeName);
       } catch (err) {
@@ -1054,6 +1057,7 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
         );
       }
       resolvedVia = resolved.via;
+      resolvedResolver = resolved.resolver;
       if (resolved.address.toLowerCase() !== plan.payee.toLowerCase()) {
         log({
           event: "guardrail-rejection",
@@ -1105,11 +1109,12 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
 
   record.payee = payee;
   record.resolvedVia = resolvedVia ?? record.resolvedVia;
+  record.resolvedResolver = resolvedResolver ?? record.resolvedResolver;
   record.failureReason = undefined;
   if (args.getPayeeUsdcBalance && record.payeeBalanceBeforeUsdc === undefined) {
     record.payeeBalanceBeforeUsdc = await args.getPayeeUsdcBalance(payee);
   }
-  transition("GUARDRAIL_PASSED", { payee, resolvedVia: record.resolvedVia, payOnly });
+  transition("GUARDRAIL_PASSED", { payee, resolvedVia: record.resolvedVia, resolvedResolver: record.resolvedResolver, payOnly });
 
   // Fresh-state guardrail re-check (phase 2): the plan may have been
   // cancelled/paused or the ceiling consumed since phase 1.

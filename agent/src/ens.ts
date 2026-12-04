@@ -15,7 +15,7 @@
 // Legacy ENSv1 resolution remains a fallback path in resolvePayeeName.
 
 import { namehash, keccak256, toHex, encodeFunctionData } from "viem";
-import { normalize } from "viem/ens";
+import { normalize, packetToBytes } from "viem/ens";
 
 export const ENSV2_SEPOLIA = {
   ETH_REGISTRAR: "0xf633e7fc17e2bbe0d0965d18ec1821dcb754a3d3",
@@ -31,7 +31,29 @@ export const ENSV2_SEPOLIA = {
   PERMISSIONED_RESOLVER_IMPL: "0x7e4b2d59938930168024201752ee5503df402303",
   VERIFIABLE_FACTORY: "0xda70306c98e97ece36f997a21368e53298572991",
   UNIVERSAL_RESOLVER_V2: "0x24e1d8e068620b647ca097f961a61055f4f42d72",
+  // Canonical Universal Resolver proxy (same address mainnet/Sepolia,
+  // library default) — primary resolution path per the ENSv2 workshop
+  // (BUILD-SPEC §14.2.1); verified resolving setpaydemo.eth 5 Dec 2026.
+  UNIVERSAL_RESOLVER_PROXY: "0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe",
+  // ENSV1Resolver mirror: names served by it are legacy-namespace names
+  // mirrored into ENSv2 — labelled "legacy-mirror", never "ensv2".
+  LEGACY_MIRROR_RESOLVER: "0x322b7581ca210a69c6d0e0d7c88a7688d2789cb0",
 } as const;
+
+export const UNIVERSAL_RESOLVER_ABI = [
+  {
+    name: "findResolver",
+    type: "function",
+    stateMutability: "view",
+    inputs: [{ type: "bytes" }],
+    outputs: [{ type: "address" }, { type: "bytes32" }, { type: "uint256" }],
+  },
+] as const;
+
+export const RESOLVER_DATA_ABI = [
+  { name: "data", type: "function", stateMutability: "view", inputs: [{ type: "bytes32" }, { type: "string" }], outputs: [{ type: "bytes" }] },
+  { name: "text", type: "function", stateMutability: "view", inputs: [{ type: "bytes32" }, { type: "string" }], outputs: [{ type: "string" }] },
+] as const;
 
 /** EAC ALL_ROLES mask: bit 0 of every nybble (one unit per role slot). */
 export const EAC_ALL_ROLES = BigInt("0x1111111111111111111111111111111111111111111111111111111111111111");
@@ -43,22 +65,51 @@ export class EnsRejection extends Error {
   }
 }
 
+export type EnsVia = "ensv2" | "legacy-mirror" | "legacy";
+
 /**
- * Resolve an ENS name to an address via the ENSv2 Universal Resolver.
- * Falls back to the chain's default Universal Resolver (legacy namespace)
- * only when ENSv2 returns no address. Throws EnsRejection when neither
+ * Resolve an ENS name to an address. Primary path: the canonical
+ * Universal Resolver proxy (0xeEeE…EeEe); the `via` label comes from
+ * the resolver the UR actually returns — the ENSV1Resolver mirror
+ * (0x322b…89cb0) means "legacy-mirror", anything else "ensv2".
+ * Fallbacks, in order: UniversalResolverV2 direct, then the chain
+ * default resolver ("legacy"). Throws EnsRejection when nothing
  * resolves — the agent never substitutes an address.
  */
 export async function resolvePayeeName(
   name: string,
   publicClient: any,
-): Promise<{ name: string; address: string; via: "ensv2" | "legacy" }> {
+): Promise<{ name: string; address: string; via: EnsVia; resolver?: string }> {
   let normalized: string;
   try {
     normalized = normalize(name);
   } catch {
     throw new EnsRejection(`nama ENS tidak valid: ${name}`);
   }
+  const viaProxy = await publicClient.getEnsAddress({
+    name: normalized,
+    universalResolverAddress: ENSV2_SEPOLIA.UNIVERSAL_RESOLVER_PROXY,
+  });
+  if (viaProxy) {
+    let resolver: string | undefined;
+    try {
+      const found = await publicClient.readContract({
+        address: ENSV2_SEPOLIA.UNIVERSAL_RESOLVER_PROXY,
+        abi: UNIVERSAL_RESOLVER_ABI,
+        functionName: "findResolver",
+        args: [toHex(packetToBytes(normalized))],
+      });
+      resolver = found[0];
+    } catch {
+      resolver = undefined; // label stays ensv2; address already proven
+    }
+    const via: EnsVia =
+      resolver?.toLowerCase() === ENSV2_SEPOLIA.LEGACY_MIRROR_RESOLVER.toLowerCase()
+        ? "legacy-mirror"
+        : "ensv2";
+    return { name: normalized, address: viaProxy, via, resolver };
+  }
+
   const viaV2 = await publicClient.getEnsAddress({
     name: normalized,
     universalResolverAddress: ENSV2_SEPOLIA.UNIVERSAL_RESOLVER_V2,
@@ -71,6 +122,110 @@ export async function resolvePayeeName(
   throw new EnsRejection(
     `nama ${normalized} tidak ter-resolve ke alamat mana pun (ENSv2 + legacy) — pembayaran ditolak, agen tidak menebak alamat`,
   );
+}
+
+// ---------------------------------------------------------------------------
+// ENSIP-31 payment-preference (ERC-7930 entries in a data record)
+// ---------------------------------------------------------------------------
+
+export interface PaymentPreferenceEntry {
+  chainId: number;
+  /** Token contract address, or null for the chain's native asset. */
+  token: string | null;
+  raw: string;
+}
+
+/** Encode one ERC-7930 entry: version 0x0001, chainType eip155 (0x0000). */
+export function encodeErc7930Entry(chainId: number, token: string | null): string {
+  const chainRef = chainId.toString(16).padStart(2, "0");
+  const chainRefBytes = chainRef.length % 2 ? "0" + chainRef : chainRef;
+  const chainRefLen = (chainRefBytes.length / 2).toString(16).padStart(2, "0");
+  const addr = token ? token.toLowerCase().replace(/^0x/, "") : "";
+  const addrLen = (addr.length / 2).toString(16).padStart(2, "0");
+  return "0x0001" + "0000" + chainRefLen + chainRefBytes + addrLen + addr;
+}
+
+/** Parse a payment-preference data-record value (concatenated entries). */
+export function parsePaymentPreference(value: string | null | undefined): PaymentPreferenceEntry[] {
+  if (!value || value === "0x") return [];
+  const hex = value.replace(/^0x/, "").toLowerCase();
+  const entries: PaymentPreferenceEntry[] = [];
+  let off = 0;
+  const byteAt = (i: number) => parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  while (off * 2 < hex.length) {
+    const start = off;
+    if (hex.slice(off * 2, off * 2 + 4) !== "0001") break; // unknown version: stop, keep what parsed
+    off += 2; // version
+    off += 2; // chainType (eip155 assumed; others not interpreted)
+    const chainRefLen = byteAt(off);
+    off += 1;
+    const chainRef = hex.slice(off * 2, (off + chainRefLen) * 2);
+    off += chainRefLen;
+    const addrLen = byteAt(off);
+    off += 1;
+    const addr = hex.slice(off * 2, (off + addrLen) * 2);
+    off += addrLen;
+    entries.push({
+      chainId: parseInt(chainRef || "0", 16),
+      token: addrLen > 0 ? "0x" + addr : null,
+      raw: "0x" + hex.slice(start * 2, off * 2),
+    });
+  }
+  return entries;
+}
+
+/**
+ * Read the payee's ENSIP-31 `payment-preference` data record through
+ * the canonical UR (findResolver → resolver.data). Returns [] when the
+ * name has no resolver or no record — absence of preference is a
+ * normal state, never an error for plan creation.
+ */
+export async function readPaymentPreference(
+  name: string,
+  publicClient: any,
+): Promise<PaymentPreferenceEntry[]> {
+  try {
+    const normalized = normalize(name);
+    const found = await publicClient.readContract({
+      address: ENSV2_SEPOLIA.UNIVERSAL_RESOLVER_PROXY,
+      abi: UNIVERSAL_RESOLVER_ABI,
+      functionName: "findResolver",
+      args: [toHex(packetToBytes(normalized))],
+    });
+    const resolver = found[0];
+    if (!resolver || /^0x0+$/.test(resolver)) return [];
+    const value = await publicClient.readContract({
+      address: resolver,
+      abi: RESOLVER_DATA_ABI,
+      functionName: "data",
+      args: [namehash(normalized), "payment-preference"],
+    });
+    return parsePaymentPreference(value);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Human note for plan confirmation. Preference informs; the
+ * subscriber's instruction governs — a plan token outside the payee's
+ * list produces an explicit warning, never a silent substitution.
+ */
+export function describePaymentPreference(
+  entries: PaymentPreferenceEntry[],
+  plan: { chainId: number; token: string | null; tokenSymbol: string },
+): string {
+  if (entries.length === 0) return "payee tidak memasang preferensi pembayaran ENSIP-31";
+  const match = entries.find(
+    (e) =>
+      e.chainId === plan.chainId &&
+      (e.token === null ? plan.token === null : plan.token !== null && e.token.toLowerCase() === plan.token.toLowerCase()),
+  );
+  if (match) return `payee menerima ${plan.tokenSymbol} di chain ${plan.chainId} (ENSIP-31 payment-preference)`;
+  const list = entries
+    .map((e) => (e.token ? `token ${e.token} chain ${e.chainId}` : `native chain ${e.chainId}`))
+    .join(", ");
+  return `PERINGATAN: ${plan.tokenSymbol} chain ${plan.chainId} tidak ada di preferensi ENSIP-31 payee (${list}) — instruksi subscriber tetap yang memerintah, konfirmasi sebelum lanjut`;
 }
 
 export const ETH_REGISTRAR_ABI = [

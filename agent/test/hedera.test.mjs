@@ -258,8 +258,8 @@ test("transferReceiptToken without a token id returns typed not-configured and t
     memo: "receipt",
   });
   assert.equal(result.status, "not-configured");
-  assert.match(result.reason, /HEDERA_RECEIPT_TOKEN_ID unset/);
-  assert.match(result.reason, /faucet top-up/);
+  assert.match(result.reason, /no SPRC receipt token configured/);
+  assert.match(result.reason, /receipt transfer skipped/);
   assert.equal(sdk.calls.length, 0);
 });
 
@@ -349,9 +349,10 @@ test("scheduleIdFromAddress derives the 0.0.N id from the long-zero address", ()
   assert.equal(scheduleIdFromAddress("0x0000000000000000000000000000000000b2fFC4"), "0.0.11730884");
 });
 
-test("hederaConfigFromEnv: disabled by default, SETPAY_HEDERA=1 enables, token id passes through", () => {
+test("hederaConfigFromEnv: disabled by default, SETPAY_HEDERA=1 enables, SPRC token defaults on, empty env disables", () => {
   assert.equal(hederaConfigFromEnv({}).enabled, false);
-  assert.equal(hederaConfigFromEnv({}).receiptTokenId, undefined);
+  assert.equal(hederaConfigFromEnv({}).receiptTokenId, "0.0.11732424");
+  assert.equal(hederaConfigFromEnv({ HEDERA_RECEIPT_TOKEN_ID: "" }).receiptTokenId, undefined);
   const on = hederaConfigFromEnv({ SETPAY_HEDERA: "1", HEDERA_RECEIPT_TOKEN_ID: "0.0.99999999" });
   assert.equal(on.enabled, true);
   assert.equal(on.receiptTokenId, "0.0.99999999");
