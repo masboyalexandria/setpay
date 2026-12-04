@@ -40,10 +40,12 @@ plan discovery, CLI and tests.
                   schedule, idempotent settlement records)
         │
         ▼
-[4] watcher       polls scheduler tick + due plans (~30 s), dedup per
-                  (planId, tick) — settlement currently executes via
-                  demo/run-once through the executor below; wiring the
-                  watch loop to trigger it is the final step in progress
+[4] watch.ts      polls registry.dueInstalments() (~30 s), settles
+                  agent-payer plans only through the executor below
+                  (requireDue; foreign-payer plans incl. legacy #1
+                  skipped; dedup per planId:index; kill switch stops
+                  settlement, not the watcher; Lasna tick observed
+                  read-only)
         │
         ▼
 [5] settle.ts     guardrailed executor: per-instalment/per-plan-ceiling/
@@ -69,7 +71,19 @@ node dist/cli.js parse "bayar andi.eth 50 USDC tiap Jumat 4 kali"
 node dist/cli.js ens-resolve setpaydemo.eth
 node dist/cli.js plans
 node dist/cli.js demo "pay 5 USDC to setpaydemo.eth every week, 4 times"
+node dist/cli.js plan-create "pay 5 USDC to setpaydemo.eth every week, 4 times" --due-now
+node dist/cli.js watch --iterations 2 --interval-ms 5000
 ```
+
+The watcher settles each due instalment autonomously: ENS re-resolution
+at settlement time, guardrails, Uniswap quote assertions, pay
+simulation, then the USDC payment — every step logged as a structured
+transition (`REQUESTED -> GUARDRAIL_PASSED/REFUSED -> EXECUTING ->
+COMPLETED/FAILED` with a keccak256 result hash). Settlement records
+persist in `agent/.setpay-settlements.json` (gitignored) so an
+ambiguous pay outcome is reconciled after a restart, never blind-retried.
+`SETPAY_KILL_SWITCH=1` or creating `agent/.setpay-kill-switch` pauses
+settlement within one poll while the watcher keeps running.
 
 Secrets are read from files/env at runtime and never printed or committed:
 `AGENT_KEY_FILE` (agent operational wallet key, chmod 600),
@@ -88,6 +102,15 @@ Secrets are read from files/env at runtime and never printed or committed:
   - WRAP via API: `0x84a66f4d5431697ebc3441d5b3e92512ab4c3f0b933446ba3144f231278befc7`
   - Instalment swap: `0xd127b64096008682170a4d32438f0e286db2227894a88794f2967841c2d4cb90`
   - USDC payment to payee: `0x2bf955381f7a825c4f27051a85760382d223f2b2ec654592dac283f9e70303e5`
+  - Watch-loop instalment (autonomous, plan 2 instalment 0, 5 Dec 2026):
+    WRAP `0x6daa4546c4087873f68e514425518d49d2876cfbaf2f7f26b06abac6004589d4`,
+    swap `0xb6ce24dba91add8d2be3e44987eeb896221c46322f3b60a4fb81550c6deb2191`
+    (CLASSIC, price impact 1.92, 0.0000001 WETH -> 39.326385 USDC),
+    pay `0x76870cf593ea1e2f2ebd474efee15fc30e0f7354e7739105912f0791aea4578a`
+    (5 USDC; payee 15 -> 20 USDC), result hash
+    `0x37c34392bb530f2c10eb4d0c48378b2230f6bda96b14c99bd60371d99bf7b4a5`.
+    The watcher observed legacy Lasna plan #1 as due on-chain in the same
+    polls and skipped it (foreign payer) — it settles agent-payer plans only.
 - ENSv2: `setpaydemo.eth` registered on Sepolia ENSv2
   (register tx `0xccaa7329c3bd260270715dcf7a40a83de9b30e38bad38ab1423b4b6c20a8fce1`),
   resolves via UniversalResolverV2 to the demo payee.

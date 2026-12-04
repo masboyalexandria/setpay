@@ -582,14 +582,22 @@ export class PlanRegistry {
     return deserializePlan(serializePlan(stored));
   }
 
-  /** Instalments due at `nowMs` on active plans (paused/cancelled/completed excluded). */
+  /**
+   * Instalments due at `nowMs` on active plans (paused/cancelled/completed
+   * excluded). The due instalment is always the one at `paymentsDone` —
+   * instalments settle strictly in order, so a `failed` or
+   * `pending_reconcile` instalment stays due for its retry (the executor
+   * reconciles before re-paying) instead of the watcher skipping ahead to
+   * a later instalment it must never settle out of order.
+   */
   dueInstalments(nowMs: number = this.now()): { plan: LocalPlan; instalment: InstalmentRecord }[] {
     const out: { plan: LocalPlan; instalment: InstalmentRecord }[] = [];
     for (const plan of this.plans) {
       if (plan.status !== "active") continue;
       if (plan.nextDueAt === null || plan.nextDueAt > nowMs) continue;
-      const next = plan.instalments.find((i) => i.status === "scheduled");
+      const next = plan.instalments.find((i) => i.index === plan.paymentsDone);
       if (!next) continue;
+      if (next.status === "settled" || next.status === "cancelled") continue;
       out.push({
         plan: deserializePlan(serializePlan(plan)),
         instalment: { ...next },

@@ -34,6 +34,23 @@
 // destination) so a blocked payment is as filmable/auditable as a settled
 // one. The parser only produces intent; guardrails here are the last word
 // before any signature.
+//
+// Settlement lifecycle (every transition is persisted + logged as a
+// `settlement-transition` event, so the watch loop's audit trail reads
+// REQUESTED -> GUARDRAIL_PASSED | GUARDRAIL_REFUSED -> EXECUTING ->
+// COMPLETED | FAILED, with PENDING_RECONCILE whenever a pay outcome is
+// ambiguous and must be reconciled before any retry):
+//   REQUESTED          attempt started, record persisted before any check
+//   GUARDRAIL_PASSED   ENS re-resolution + phase-1 guardrails passed
+//   GUARDRAIL_REFUSED  ENS/guardrail refusal — no quote, no signature,
+//                      no broadcast; the instalment stays retryable
+//   EXECUTING          swap landed (or pay-only retry), pay leg in flight
+//   COMPLETED          pay landed, result hash recorded
+//   FAILED             swap/pay failed in a known way — retryable
+//   PENDING_RECONCILE  pay outcome unknown — reconcile, never blind-retry
+
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 
 import { keccak256, toHex } from "viem";
 
@@ -305,6 +322,7 @@ export function executorPlanFromLocal(plan: LocalPlan): ExecutorPlan {
 export type SettlementStatus =
   | "REQUESTED"
   | "GUARDRAIL_PASSED"
+  | "GUARDRAIL_REFUSED"
   | "EXECUTING"
   | "COMPLETED"
   | "FAILED"
@@ -345,6 +363,61 @@ export class InMemorySettlementStore implements SettlementStore {
   }
   save(record: SettlementRecord): void {
     this.records.set(record.instalmentKey, structuredClone(record));
+  }
+}
+
+function serializeSettlementRecord(r: SettlementRecord): Record<string, unknown> {
+  return {
+    ...r,
+    amountUsdc: r.amountUsdc.toString(),
+    swapAmountOutUsdc: r.swapAmountOutUsdc?.toString(),
+    payeeBalanceBeforeUsdc: r.payeeBalanceBeforeUsdc?.toString(),
+  };
+}
+
+function deserializeSettlementRecord(raw: any): SettlementRecord {
+  return {
+    ...raw,
+    amountUsdc: BigInt(raw.amountUsdc),
+    swapAmountOutUsdc: raw.swapAmountOutUsdc != null ? BigInt(raw.swapAmountOutUsdc) : undefined,
+    payeeBalanceBeforeUsdc:
+      raw.payeeBalanceBeforeUsdc != null ? BigInt(raw.payeeBalanceBeforeUsdc) : undefined,
+  };
+}
+
+/**
+ * JSON-file settlement store: reconcile state (swap/pay hashes, payee
+ * balance evidence) survives watcher restarts, so an instalment whose
+ * pay outcome was ambiguous is reconciled after a restart — never
+ * blind-retried. The file is agent state, gitignored like the plan book.
+ */
+export class FileSettlementStore implements SettlementStore {
+  private records = new Map<string, SettlementRecord>();
+
+  constructor(private path: string) {
+    if (existsSync(path)) {
+      const text = readFileSync(path, "utf8").trim();
+      if (text) {
+        const parsed = JSON.parse(text);
+        const list: any[] = Array.isArray(parsed) ? parsed : Object.values(parsed ?? {});
+        for (const raw of list) {
+          const record = deserializeSettlementRecord(raw);
+          this.records.set(record.instalmentKey, record);
+        }
+      }
+    }
+  }
+
+  get(instalmentKey: string): SettlementRecord | null {
+    const r = this.records.get(instalmentKey);
+    return r ? structuredClone(r) : null;
+  }
+
+  save(record: SettlementRecord): void {
+    this.records.set(record.instalmentKey, structuredClone(record));
+    mkdirSync(dirname(this.path), { recursive: true });
+    const list = [...this.records.values()].map(serializeSettlementRecord);
+    writeFileSync(this.path, JSON.stringify(list, null, 2) + "\n", "utf8");
   }
 }
 
@@ -600,11 +673,26 @@ export async function reconcileSettlement(args: {
   const record = structuredClone(args.record);
   if (record.status === "COMPLETED") return { outcome: "completed", record };
 
-  const complete = (evidence: string) => {
-    record.status = "COMPLETED";
+  const transition = (to: SettlementStatus, extra: Record<string, unknown> = {}) => {
+    const from = record.status;
+    record.status = to;
     record.updatedAt = now();
-    record.resultHash = settlementResultHash(record);
     args.store?.save(record);
+    log({
+      event: "settlement-transition",
+      instalmentKey: record.instalmentKey,
+      planId: record.planId,
+      instalmentIndex: record.instalmentIndex,
+      from,
+      to,
+      ...(to === "COMPLETED" ? { resultHash: record.resultHash } : {}),
+      ...extra,
+    });
+  };
+
+  const complete = (evidence: string) => {
+    record.resultHash = settlementResultHash(record);
+    transition("COMPLETED", { evidence });
     if (record.swapTxHash && record.payTxHash) {
       args.registry?.recordSettlement(record.planId, {
         instalmentIndex: record.instalmentIndex,
@@ -627,11 +715,9 @@ export async function reconcileSettlement(args: {
     }
     if (receipt?.status === "success") return complete("pay-tx-receipt-success");
     if (receipt?.status === "reverted") {
-      record.status = "FAILED";
       record.payReverted = true;
       record.failureReason = "pay tx reverted on-chain — pay leg may be retried, swap must not repeat";
-      record.updatedAt = now();
-      args.store?.save(record);
+      transition("FAILED", { reason: record.failureReason });
       args.registry?.recordInstalmentFailure(record.planId, {
         instalmentIndex: record.instalmentIndex,
         status: "failed",
@@ -651,10 +737,8 @@ export async function reconcileSettlement(args: {
       return complete("payee-balance-increased");
     }
     if (!record.payTxHash) {
-      record.status = "FAILED";
       record.failureReason = "no pay tx hash and payee balance unchanged — payment never landed, pay leg may be retried";
-      record.updatedAt = now();
-      args.store?.save(record);
+      transition("FAILED", { reason: record.failureReason });
       args.registry?.recordInstalmentFailure(record.planId, {
         instalmentIndex: record.instalmentIndex,
         status: "failed",
@@ -666,9 +750,7 @@ export async function reconcileSettlement(args: {
     }
   }
 
-  record.status = "PENDING_RECONCILE";
-  record.updatedAt = now();
-  args.store?.save(record);
+  transition("PENDING_RECONCILE");
   log({ event: "reconcile-still-pending", instalmentKey: record.instalmentKey, payTxHash: record.payTxHash });
   return { outcome: "still-pending", record };
 }
@@ -699,14 +781,56 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
   //    what may run. Completed -> replay. Uncertain -> reconcile first.
   let record = store.get(key);
   let payOnly = false;
+
+  /** Persist a lifecycle transition and log it (REQUESTED -> ... -> COMPLETED/FAILED). */
+  const transition = (to: SettlementStatus, extra: Record<string, unknown> = {}) => {
+    if (!record) throw new Error("settlement transition before record exists");
+    const from = record.status;
+    record.status = to;
+    save(record);
+    log({
+      event: "settlement-transition",
+      instalmentKey: key,
+      planId: plan.planId,
+      instalmentIndex,
+      from,
+      to,
+      ...(to === "COMPLETED" ? { resultHash: record.resultHash } : {}),
+      ...extra,
+    });
+  };
+
   if (record) {
     if (record.status === "COMPLETED") {
       log({ event: "idempotent-replay", instalmentKey: key, payTxHash: record.payTxHash });
+      // Heal a registry that missed the original recordSettlement (crash
+      // between pay and registry write): recording is idempotent per
+      // payTxHash, so a replay re-records safely and never double-pays.
+      if (args.registry && record.swapTxHash && record.payTxHash) {
+        try {
+          args.registry.recordSettlement(record.planId, {
+            instalmentIndex: record.instalmentIndex,
+            swapTxHash: record.swapTxHash,
+            payTxHash: record.payTxHash,
+            amountUsdc: record.amountUsdc,
+            settledAt: record.updatedAt,
+          });
+        } catch (err) {
+          log({
+            event: "registry-rerecord-failed",
+            instalmentKey: key,
+            reason: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
       return { ...resultFromRecord(record, args.ledger, plan.paymentsDone), idempotentReplay: true };
     }
     // Only uncertain states reconcile. A FAILED record (e.g. pay tx known
     // reverted) is already reconciled — it goes straight to the pay-only
     // retry below and must never be "completed" by a later receipt read.
+    // GUARDRAIL_REFUSED / REQUESTED / GUARDRAIL_PASSED records never moved
+    // money (a landed swap flips the record to EXECUTING first), so they
+    // fall through to a fresh attempt.
     if (record.status === "PENDING_RECONCILE" || record.status === "EXECUTING") {
       const rec = await reconcileSettlement({
         record,
@@ -738,55 +862,10 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
     }
   }
 
-  // 1. Resolve the payee. ENS names re-resolve at settlement time; a
-  //    resolution that no longer matches the approved address is refused.
-  let payee = plan.payee;
-  let resolvedVia: string | undefined;
-  if (plan.payeeName) {
-    if (!args.resolveEns) {
-      throw new GuardrailRejection("ENS_RESOLUTION_FAILED", `plan payee is ENS name ${plan.payeeName} but no ENS resolver was injected`);
-    }
-    let resolved: { address: string; via: string };
-    try {
-      resolved = await args.resolveEns(plan.payeeName);
-    } catch (err) {
-      throw new GuardrailRejection(
-        "ENS_RESOLUTION_FAILED",
-        `ENS name ${plan.payeeName} did not resolve (${err instanceof Error ? err.message : String(err)}) — refusing to pay`,
-      );
-    }
-    resolvedVia = resolved.via;
-    if (resolved.address.toLowerCase() !== plan.payee.toLowerCase()) {
-      log({
-        event: "guardrail-rejection",
-        code: "PAYEE_RESOLUTION_CHANGED",
-        planId: plan.planId,
-        payeeName: plan.payeeName,
-        approvedPayee: plan.payee,
-        resolvedPayee: resolved.address,
-      });
-      throw new GuardrailRejection(
-        "PAYEE_RESOLUTION_CHANGED",
-        `${plan.payeeName} now resolves to ${resolved.address}, not the approved payee ${plan.payee} — refusing to pay a changed address`,
-      );
-    }
-    payee = resolved.address;
-  }
-  const payTo = args.payTo ?? payee;
-
-  // 2. Guardrails, phase 1 (before any quote or broadcast).
-  assertGuardrails({
-    plan: { ...plan, payee },
-    guardrails: args.guardrails,
-    ledger: args.ledger,
-    amount,
-    payTo,
-    nowMs: now(),
-    requireDue: args.requireDue,
-    log,
-    phase: "pre-quote",
-  });
-
+  // 1. Open the attempt: the record exists (REQUESTED) before ENS
+  //    resolution or guardrails run, so a refusal is persisted and
+  //    logged as GUARDRAIL_REFUSED — a blocked payment leaves the same
+  //    audit trail as a settled one, and stays retryable next poll.
   if (!record) {
     record = {
       instalmentKey: key,
@@ -794,20 +873,94 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
       instalmentIndex,
       status: "REQUESTED",
       amountUsdc: amount,
-      payee,
+      payee: plan.payee,
       payeeName: plan.payeeName ?? null,
-      resolvedVia,
       createdAt: now(),
       updatedAt: now(),
     };
+    save(record);
+    log({
+      event: "settlement-transition",
+      instalmentKey: key,
+      planId: plan.planId,
+      instalmentIndex,
+      from: null,
+      to: "REQUESTED",
+      amountUsdc: amount.toString(),
+      payee: plan.payee,
+      payeeName: plan.payeeName ?? null,
+    });
+  } else {
+    record.amountUsdc = amount;
+    transition("REQUESTED", { retry: true, payOnly });
   }
+
+  // 2. Resolve the payee + guardrails phase 1. ENS names re-resolve at
+  //    settlement time; a resolution that no longer matches the approved
+  //    address is refused. Any refusal transitions to GUARDRAIL_REFUSED
+  //    (no quote, no signature, no broadcast) and rethrows.
+  let payee = plan.payee;
+  let resolvedVia: string | undefined;
+  let payTo = args.payTo ?? payee;
+  try {
+    if (plan.payeeName) {
+      if (!args.resolveEns) {
+        throw new GuardrailRejection("ENS_RESOLUTION_FAILED", `plan payee is ENS name ${plan.payeeName} but no ENS resolver was injected`);
+      }
+      let resolved: { address: string; via: string };
+      try {
+        resolved = await args.resolveEns(plan.payeeName);
+      } catch (err) {
+        throw new GuardrailRejection(
+          "ENS_RESOLUTION_FAILED",
+          `ENS name ${plan.payeeName} did not resolve (${err instanceof Error ? err.message : String(err)}) — refusing to pay`,
+        );
+      }
+      resolvedVia = resolved.via;
+      if (resolved.address.toLowerCase() !== plan.payee.toLowerCase()) {
+        log({
+          event: "guardrail-rejection",
+          code: "PAYEE_RESOLUTION_CHANGED",
+          planId: plan.planId,
+          payeeName: plan.payeeName,
+          approvedPayee: plan.payee,
+          resolvedPayee: resolved.address,
+        });
+        throw new GuardrailRejection(
+          "PAYEE_RESOLUTION_CHANGED",
+          `${plan.payeeName} now resolves to ${resolved.address}, not the approved payee ${plan.payee} — refusing to pay a changed address`,
+        );
+      }
+      payee = resolved.address;
+    }
+    payTo = args.payTo ?? payee;
+
+    assertGuardrails({
+      plan: { ...plan, payee },
+      guardrails: args.guardrails,
+      ledger: args.ledger,
+      amount,
+      payTo,
+      nowMs: now(),
+      requireDue: args.requireDue,
+      log,
+      phase: "pre-quote",
+    });
+  } catch (err) {
+    if (err instanceof GuardrailRejection) {
+      record.failureReason = err.message;
+      transition("GUARDRAIL_REFUSED", { code: err.code, reason: err.message });
+    }
+    throw err;
+  }
+
   record.payee = payee;
   record.resolvedVia = resolvedVia ?? record.resolvedVia;
-  record.status = "GUARDRAIL_PASSED";
+  record.failureReason = undefined;
   if (args.getPayeeUsdcBalance && record.payeeBalanceBeforeUsdc === undefined) {
     record.payeeBalanceBeforeUsdc = await args.getPayeeUsdcBalance(payee);
   }
-  save(record);
+  transition("GUARDRAIL_PASSED", { payee, resolvedVia: record.resolvedVia, payOnly });
 
   // Fresh-state guardrail re-check (phase 2): the plan may have been
   // cancelled/paused or the ceiling consumed since phase 1.
@@ -862,9 +1015,11 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
         },
       });
     } catch (err) {
-      record.status = "FAILED";
       record.failureReason = err instanceof Error ? err.message : String(err);
-      save(record);
+      transition("FAILED", {
+        reason: record.failureReason,
+        ...(err instanceof GuardrailRejection ? { code: err.code } : {}),
+      });
       args.registry?.recordInstalmentFailure(plan.planId, { instalmentIndex, status: "failed" });
       // executeSwapViaApi asserts routing before the assertQuote hook;
       // normalize its rejection into the executor's guardrail vocabulary.
@@ -875,8 +1030,12 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
     record.routing = swap.routing;
     record.priceImpact = asserted?.priceImpact ?? swap.priceImpact;
     record.swapAmountOutUsdc = asserted?.amountOutUsdc ?? BigInt(swap.amountOut);
-    record.status = "EXECUTING";
-    save(record);
+    transition("EXECUTING", {
+      swapTxHash: swap.swapTxHash,
+      routing: swap.routing,
+      priceImpact: record.priceImpact,
+      swapAmountOutUsdc: record.swapAmountOutUsdc.toString(),
+    });
     log({
       event: "swap-settled",
       planId: plan.planId,
@@ -887,9 +1046,8 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
       priceImpact: record.priceImpact,
     });
     if (record.swapAmountOutUsdc < amount) {
-      record.status = "FAILED";
       record.failureReason = `swap output ${record.swapAmountOutUsdc} below instalment ${amount}`;
-      save(record);
+      transition("FAILED", { code: "INSUFFICIENT_SWAP_OUTPUT", reason: record.failureReason });
       args.registry?.recordInstalmentFailure(plan.planId, {
         instalmentIndex,
         status: "failed",
@@ -903,21 +1061,37 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
     }
   } else {
     log({ event: "pay-only-retry", instalmentKey: key, swapTxHash: record.swapTxHash });
-    record.status = "EXECUTING";
     record.payReverted = false;
     record.payTxHash = undefined;
-    save(record);
+    transition("EXECUTING", { payOnlyRetry: true, swapTxHash: record.swapTxHash });
   }
 
   // 4. Pay leg: re-check fresh state, simulate (eth_call), then broadcast.
-  await recheck("pre-pay");
+  //    A pre-pay guardrail failure (plan cancelled/paused after the swap,
+  //    ceiling consumed) fails the instalment with the swap evidence
+  //    attached — the swap is never repeated, and the refusal is logged
+  //    instead of escaping with the record stuck in EXECUTING.
+  try {
+    await recheck("pre-pay");
+  } catch (err) {
+    if (err instanceof GuardrailRejection) {
+      record.failureReason = err.message;
+      transition("FAILED", { code: err.code, phase: "pre-pay", reason: err.message });
+      args.registry?.recordInstalmentFailure(plan.planId, {
+        instalmentIndex,
+        status: "failed",
+        swapTxHash: record.swapTxHash,
+        swapAmountOutUsdc: record.swapAmountOutUsdc,
+      });
+    }
+    throw err;
+  }
   try {
     await args.simulatePay(payTo, amount);
     log({ event: "pay-simulation-ok", instalmentKey: key, payee: payTo, amountUsdc: amount.toString() });
   } catch (err) {
-    record.status = "FAILED";
     record.failureReason = `pay simulation failed: ${err instanceof Error ? err.message : String(err)}`;
-    save(record);
+    transition("FAILED", { code: "SIMULATION_FAILED", reason: record.failureReason });
     args.registry?.recordInstalmentFailure(plan.planId, {
       instalmentIndex,
       status: "failed",
@@ -934,9 +1108,8 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
     // Ambiguous outcome: the transfer may or may not have landed. Record
     // what we know and reconcile — never blind-retry.
     record.payTxHash = extractTxHash(err) ?? record.payTxHash;
-    record.status = "PENDING_RECONCILE";
     record.failureReason = err instanceof Error ? err.message : String(err);
-    save(record);
+    transition("PENDING_RECONCILE", { reason: record.failureReason, payTxHash: record.payTxHash });
     args.registry?.recordInstalmentFailure(plan.planId, {
       instalmentIndex,
       status: "pending_reconcile",
@@ -968,9 +1141,8 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
   }
 
   record.payTxHash = payTxHash;
-  record.status = "COMPLETED";
   record.resultHash = settlementResultHash(record);
-  save(record);
+  transition("COMPLETED", { swapTxHash: record.swapTxHash, payTxHash });
   args.registry?.recordSettlement(plan.planId, {
     instalmentIndex,
     swapTxHash: record.swapTxHash ?? "",

@@ -3,3 +3,5 @@ dist/
 .env
 *.key
 .setpay-state.json
+.setpay-settlements.json
+.setpay-kill-switch

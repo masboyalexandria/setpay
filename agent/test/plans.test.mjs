@@ -123,6 +123,29 @@ test("registry: due instalments respect schedule and pause", () => {
   assert.equal(reg.dueInstalments(T0 + 604800 * 1000).length, 1);
 });
 
+test("registry: failed instalment stays due for retry (watcher never skips ahead)", () => {
+  const reg = makeRegistry();
+  const plan = reg.createPlan(createArgs());
+  const dueAt = T0 + 604800 * 1000;
+  reg.recordInstalmentFailure(plan.planId, { instalmentIndex: 0, status: "failed", swapTxHash: "0xswap0" });
+  const due = reg.dueInstalments(dueAt);
+  assert.equal(due.length, 1);
+  assert.equal(due[0].instalment.index, 0); // retry instalment 0, not instalment 1
+  assert.equal(due[0].instalment.status, "failed");
+  reg.recordInstalmentFailure(plan.planId, { instalmentIndex: 0, status: "pending_reconcile" });
+  assert.equal(reg.dueInstalments(dueAt)[0].instalment.status, "pending_reconcile");
+  // After the retry settles, the next instalment becomes the due one.
+  reg.recordSettlement(plan.planId, {
+    instalmentIndex: 0,
+    swapTxHash: "0xswap0",
+    payTxHash: "0xpay0",
+    amountUsdc: 5_000_000n,
+    settledAt: dueAt,
+  });
+  assert.equal(reg.dueInstalments(dueAt).length, 0);
+  assert.equal(reg.dueInstalments(dueAt + 604800 * 1000)[0].instalment.index, 1);
+});
+
 test("registry: recordSettlement advances schedule, spends ceiling, completes at the end", () => {
   const reg = makeRegistry();
   const plan = reg.createPlan(createArgs());

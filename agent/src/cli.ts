@@ -9,18 +9,31 @@
 //   demo ["<sentence>"]           end-to-end live demo: parse -> ENS resolve ->
 //                                 guardrail rejection -> wrap -> swap -> pay USDC
 //   run-once ["<sentence>"]       settle one instalment now (real txs)
-//   watch [--iterations N]        poll due plans, dedup per (planId, tick)
+//   plan-create "<sentence>" [--due-now]
+//                                 parse -> ENS resolve -> Lasna match/create ->
+//                                 record the local plan (ceiling approved,
+//                                 pay per use); --due-now makes instalment 0
+//                                 due immediately for the watcher
+//   watch [--iterations N] [--interval-ms MS]
+//                                 poll registry.dueInstalments() and settle
+//                                 due agent-payer instalments through the
+//                                 executor (requireDue, dedup planId:index,
+//                                 transition logging). Foreign-payer plans
+//                                 (legacy #1) are skipped, never touched.
 //
 // Secrets are read from files/env at runtime and never printed:
 //   AGENT_KEY_FILE        (default ~/workspace/frantic-and-agents/ethglobal-agent-sepolia-key.txt)
 //   UNISWAP_API_KEY_FILE  (default ~/workspace/ethglobal-agentic-markets/uniswap-api-key.txt)
 //   UNISWAP_API_KEY       (env override)
-// Guardrails: AGENT_DAILY_CAP_USDC (default 100), SETPAY_KILL_SWITCH=1.
+// Guardrails: AGENT_DAILY_CAP_USDC (default 100), SETPAY_KILL_SWITCH=1
+// (or create agent/.setpay-kill-switch) — stops settlement, not the watcher.
+// State: SETPAY_STATE_FILE (default agent/.setpay-state.json),
+// SETPAY_SETTLEMENTS_FILE (default agent/.setpay-settlements.json).
 
 import { createPublicClient, createWalletClient, http, parseUnits, formatUnits, formatEther, defineChain, encodeFunctionData } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { sepolia } from "viem/chains";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -31,7 +44,7 @@ import {
   settleInstalment,
   executeDueInstalment,
   executorPlanFromLocal,
-  InMemorySettlementStore,
+  FileSettlementStore,
   GuardrailRejection,
   type PlanTerms,
 } from "./settle.js";
@@ -41,13 +54,13 @@ import {
   readDuePlanIds,
   findMatchingPlan,
   createPlanForIntent,
-  DueDedup,
   PlanRegistry,
   FilePlanStore,
   approveCeiling,
   LASNA_RPC,
   LASNA_CHAIN_ID,
 } from "./plans.js";
+import { runWatch } from "./watch.js";
 
 const SEPOLIA_RPC = process.env.SEPOLIA_RPC ?? "https://ethereum-sepolia-rpc.publicnode.com";
 const EXPLORER = "https://sepolia.etherscan.io/tx/";
@@ -96,6 +109,76 @@ const ERC20_ABI = [
 
 function jsonLog(event: Record<string, unknown>) {
   console.log(JSON.stringify(event));
+}
+
+/** Durable agent state paths (gitignored): plan book + settlement records. */
+function statePaths() {
+  return {
+    plans: process.env.SETPAY_STATE_FILE ?? fileURLToPath(new URL("../.setpay-state.json", import.meta.url)),
+    settlements:
+      process.env.SETPAY_SETTLEMENTS_FILE ?? fileURLToPath(new URL("../.setpay-settlements.json", import.meta.url)),
+    killFile: process.env.SETPAY_KILL_FILE ?? fileURLToPath(new URL("../.setpay-kill-switch", import.meta.url)),
+  };
+}
+
+function openRegistry() {
+  const paths = statePaths();
+  return { registry: new PlanRegistry(new FilePlanStore(paths.plans)), paths };
+}
+
+/**
+ * Kill switch: SETPAY_KILL_SWITCH=1 at startup, or the kill file at any
+ * time. Re-read every watcher poll, so creating the file stops settlement
+ * within one interval without killing the watcher process.
+ */
+function killSwitchActive(): boolean {
+  return process.env.SETPAY_KILL_SWITCH === "1" || existsSync(statePaths().killFile);
+}
+
+function guardrailsFromEnv() {
+  return {
+    dailyCapUsdc: parseUnits(process.env.AGENT_DAILY_CAP_USDC ?? "100", 6),
+    killSwitch: killSwitchActive(),
+  };
+}
+
+/** Chain wiring shared by demo/run-once and the watcher. */
+function settlementWiring(ctx: ReturnType<typeof sepoliaClients>) {
+  const { account, publicClient, walletClient } = ctx;
+  const simulatePay = async (to: string, amountUsdc: bigint) => {
+    await publicClient.call({
+      account: account.address as `0x${string}`,
+      to: SEPOLIA_TOKENS.USDC as `0x${string}`,
+      data: encodeFunctionData({ abi: ERC20_ABI, functionName: "transfer", args: [to as `0x${string}`, amountUsdc] }),
+    });
+  };
+  const transferUsdc = async (to: string, amountUsdc: bigint) => {
+    const hash = await walletClient.writeContract({
+      address: SEPOLIA_TOKENS.USDC as `0x${string}`,
+      abi: ERC20_ABI,
+      functionName: "transfer",
+      args: [to as `0x${string}`, amountUsdc],
+    });
+    const receipt = await publicClient.waitForTransactionReceipt({ hash });
+    if (receipt.status !== "success") throw new Error(`USDC transfer ${hash} reverted`);
+    return hash;
+  };
+  const getPayeeUsdcBalance = async (address: string): Promise<bigint> =>
+    publicClient.readContract({
+      address: SEPOLIA_TOKENS.USDC as `0x${string}`,
+      abi: ERC20_ABI,
+      functionName: "balanceOf",
+      args: [address as `0x${string}`],
+    });
+  const getReceipt = async (hash: string) => {
+    try {
+      const receipt = await publicClient.getTransactionReceipt({ hash: hash as `0x${string}` });
+      return { status: receipt.status };
+    } catch {
+      return null;
+    }
+  };
+  return { simulatePay, transferUsdc, getPayeeUsdcBalance, getReceipt };
 }
 
 async function resolveIntentPayee(intent: ReturnType<typeof parseIntent>, publicClient: any) {
@@ -219,35 +302,12 @@ async function runDemo(sentence: string, settleNow: boolean) {
 
   // Plan discovery on Lasna (match or create). A funding blocker is reported
   // explicitly and settlement continues on local terms derived from the intent.
-  let planId = "local";
-  try {
-    const lasna = lasnaClients();
-    const plans = await readPlans(lasna.publicClient);
-    const match = findMatchingPlan(intent, resolved.address, account.address, plans);
-    if (match) {
-      planId = match.planId.toString();
-      console.log(`plan: matched existing Lasna plan ${planId}`);
-      evidence.plan = { source: "lasna-match", planId };
-    } else {
-      const created = await createPlanForIntent({
-        intent,
-        resolvedPayee: resolved.address,
-        payer: account.address,
-        publicClient: lasna.publicClient,
-        walletClient: lasna.walletClient,
-        log: jsonLog,
-      });
-      planId = created.planId.toString();
-      console.log(`plan: created Lasna plan ${planId} tx=${created.createTxHash}`);
-      evidence.plan = { source: "lasna-create", planId, createTxHash: created.createTxHash, depositTxHash: created.depositTxHash };
-    }
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    console.log(`plan: Lasna create blocked (${reason}) — settling on local intent terms`);
-    evidence.plan = { source: "local-terms", blocker: reason };
-  }
+  const discovered = await discoverPlanId(intent, resolved.address, account.address);
+  const planId = discovered.planId;
+  evidence.plan = discovered.evidence;
 
-  const dailyCapUsdc = parseUnits(process.env.AGENT_DAILY_CAP_USDC ?? "100", 6);
+  const guardrails = guardrailsFromEnv();
+  const dailyCapUsdc = guardrails.dailyCapUsdc;
   // 0.000002 WETH per instalment (quotes ~748 USDC testnet, impact 0.61%):
   // tiny by design — Sepolia pool prices are testnet artifacts, and the
   // agent's Sepolia ETH must stretch across demo/video runs.
@@ -256,9 +316,7 @@ async function runDemo(sentence: string, settleNow: boolean) {
 
   // Durable plan book: paymentsDone/ledger persist across runs, so repeat
   // demo runs settle the NEXT instalment instead of re-paying instalment 0.
-  const statePath =
-    process.env.SETPAY_STATE_FILE ?? fileURLToPath(new URL("../.setpay-state.json", import.meta.url));
-  const registry = new PlanRegistry(new FilePlanStore(statePath));
+  const { registry, paths } = openRegistry();
   let localPlan = registry.getPlan(planId);
   if (!localPlan) {
     localPlan = registry.createPlan({
@@ -304,7 +362,6 @@ async function runDemo(sentence: string, settleNow: boolean) {
     tokenIn: SEPOLIA_TOKENS.WETH,
     amountInPerInstalment,
   };
-  const guardrails = { dailyCapUsdc, killSwitch: process.env.SETPAY_KILL_SWITCH === "1" };
   const ledger = {
     spentTodayUsdc: registry.spentSince(Date.now() - 24 * 3600 * 1000),
     paidUnderPlanUsdc: localPlan.spentUsdc,
@@ -323,39 +380,7 @@ async function runDemo(sentence: string, settleNow: boolean) {
     });
     return { swapTxHash: res.swapTxHash, amountOutUsdc: BigInt(res.amountOut), routing: res.routing };
   };
-  const transferUsdc = async (to: string, amountUsdc: bigint) => {
-    const hash = await walletClient.writeContract({
-      address: SEPOLIA_TOKENS.USDC as `0x${string}`,
-      abi: ERC20_ABI,
-      functionName: "transfer",
-      args: [to as `0x${string}`, amountUsdc],
-    });
-    const receipt = await publicClient.waitForTransactionReceipt({ hash });
-    if (receipt.status !== "success") throw new Error(`USDC transfer ${hash} reverted`);
-    return hash;
-  };
-  const simulatePay = async (to: string, amountUsdc: bigint) => {
-    await publicClient.call({
-      account: account.address as `0x${string}`,
-      to: SEPOLIA_TOKENS.USDC as `0x${string}`,
-      data: encodeFunctionData({ abi: ERC20_ABI, functionName: "transfer", args: [to as `0x${string}`, amountUsdc] }),
-    });
-  };
-  const getPayeeUsdcBalance = async (address: string): Promise<bigint> =>
-    publicClient.readContract({
-      address: SEPOLIA_TOKENS.USDC as `0x${string}`,
-      abi: ERC20_ABI,
-      functionName: "balanceOf",
-      args: [address as `0x${string}`],
-    });
-  const getReceipt = async (hash: string) => {
-    try {
-      const receipt = await publicClient.getTransactionReceipt({ hash: hash as `0x${string}` });
-      return { status: receipt.status };
-    } catch {
-      return null;
-    }
-  };
+  const { simulatePay, transferUsdc, getPayeeUsdcBalance, getReceipt } = settlementWiring(ctx);
 
   // Guardrail proof: an instalment above the daily cap is rejected whole.
   try {
@@ -406,7 +431,7 @@ async function runDemo(sentence: string, settleNow: boolean) {
     transferUsdc,
     getReceipt,
     getPayeeUsdcBalance,
-    store: new InMemorySettlementStore(),
+    store: new FileSettlementStore(paths.settlements),
     registry,
     refreshState: async () => {
       const fresh = registry.getPlan(planId);
@@ -458,19 +483,218 @@ async function runDemo(sentence: string, settleNow: boolean) {
   console.log(JSON.stringify(evidence, null, 2));
 }
 
-async function cmdWatch(iterations: number) {
-  const { publicClient } = lasnaClients();
-  const dedup = new DueDedup();
-  for (let i = 0; i < iterations; i++) {
-    const { tick, due } = await readDuePlanIds(publicClient);
-    for (const planId of due) {
-      if (dedup.claim(planId, tick)) {
-        jsonLog({ event: "plan-due", planId: planId.toString(), tick: tick.toString() });
-      }
+/**
+ * Match an intent to a Lasna vault plan, creating one when none matches.
+ * A funding blocker is reported explicitly and the caller continues on
+ * local terms ("local" plan id) — settlement itself is Sepolia-side.
+ */
+async function discoverPlanId(
+  intent: ReturnType<typeof parseIntent>,
+  resolvedAddress: string,
+  accountAddress: string,
+): Promise<{ planId: string; evidence: Record<string, unknown> }> {
+  try {
+    const lasna = lasnaClients();
+    const plans = await readPlans(lasna.publicClient);
+    const match = findMatchingPlan(intent, resolvedAddress, accountAddress, plans);
+    if (match) {
+      const planId = match.planId.toString();
+      console.log(`plan: matched existing Lasna plan ${planId}`);
+      return { planId, evidence: { source: "lasna-match", planId } };
     }
-    if (due.length === 0) jsonLog({ event: "watch-poll", tick: tick.toString(), due: 0 });
-    if (i + 1 < iterations) await new Promise((r) => setTimeout(r, 30_000));
+    const created = await createPlanForIntent({
+      intent,
+      resolvedPayee: resolvedAddress,
+      payer: accountAddress,
+      publicClient: lasna.publicClient,
+      walletClient: lasna.walletClient,
+      log: jsonLog,
+    });
+    const planId = created.planId.toString();
+    console.log(`plan: created Lasna plan ${planId} tx=${created.createTxHash}`);
+    return {
+      planId,
+      evidence: { source: "lasna-create", planId, createTxHash: created.createTxHash, depositTxHash: created.depositTxHash },
+    };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    console.log(`plan: Lasna create blocked (${reason}) — settling on local intent terms`);
+    return { planId: "local", evidence: { source: "local-terms", blocker: reason } };
   }
+}
+
+/**
+ * Record a subscription in the local plan book without settling it: the
+ * watcher settles instalments as they come due. --due-now schedules
+ * instalment 0 immediately (demo/video runs).
+ */
+async function cmdPlanCreate(sentence: string, dueNow: boolean) {
+  const ctx = sepoliaClients();
+  const { account, publicClient } = ctx;
+  const intent = parseIntent(sentence);
+  console.log(`intent: ${intent.summary}`);
+  const resolved = await resolveIntentPayee(intent, publicClient);
+  console.log(`payee: ${intent.payeeName ?? intent.payee} -> ${resolved.address} (via ${resolved.via})`);
+
+  const { planId, evidence: planEvidence } = await discoverPlanId(intent, resolved.address, account.address);
+
+  const amountInPerInstalment = BigInt(process.env.AGENT_AMOUNT_IN_WEI ?? "2000000000000");
+  const amountUsdc = intent.tokenSymbol === "USDC" ? intent.amountWei : parseUnits("5", 6);
+  const { registry, paths } = openRegistry();
+  const existing = registry.getPlan(planId);
+  if (existing) {
+    if (dueNow && existing.nextDueAt !== null && existing.nextDueAt > Date.now()) {
+      throw new Error(
+        `plan ${planId} already exists and instalment ${existing.paymentsDone} is not due until ${new Date(existing.nextDueAt).toISOString()} — use a different amount/sentence for a fresh due-now plan`,
+      );
+    }
+    console.log(`registry: plan ${planId} already recorded (${existing.paymentsDone}/${existing.payments} settled, status ${existing.status})`);
+    console.log(
+      JSON.stringify(
+        {
+          agent: account.address,
+          sentence,
+          resolvedPayee: resolved,
+          plan: planEvidence,
+          registry: {
+            planId: existing.planId,
+            status: existing.status,
+            paymentsDone: existing.paymentsDone,
+            payments: existing.payments,
+            spentUsdc: formatUnits(existing.spentUsdc, 6),
+            ceilingUsdc: formatUnits(existing.ceiling.ceilingUsdc, 6),
+            nextDueAt: existing.nextDueAt,
+            dueNow: existing.nextDueAt !== null && existing.nextDueAt <= Date.now(),
+          },
+          stateFile: paths.plans,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  const localPlan = registry.createPlan({
+    intent,
+    resolvedPayee: resolved.address,
+    payer: account.address,
+    ceiling: approveCeiling({
+      amountUsdc,
+      payments: intent.payments,
+      tokenOut: SEPOLIA_TOKENS.USDC,
+      spender: SEPOLIA_UNIVERSAL_ROUTER_2_1_2,
+      approvedAt: Date.now(),
+    }),
+    tokenIn: SEPOLIA_TOKENS.WETH,
+    amountInPerInstalment,
+    amountUsdc,
+    planId,
+    onChainPlanId: planId === "local" ? undefined : planId,
+    firstDueAt: dueNow ? Date.now() : undefined,
+  });
+  console.log(
+    `registry: plan ${planId} recorded (ceiling ${formatUnits(localPlan.ceiling.ceilingUsdc, 6)} USDC approved, pay per use; instalment 0 due ${localPlan.nextDueAt !== null ? new Date(localPlan.nextDueAt).toISOString() : "never"})`,
+  );
+  console.log(
+    JSON.stringify(
+      {
+        agent: account.address,
+        sentence,
+        intent: { ...intent, amountWei: intent.amountWei.toString() },
+        resolvedPayee: resolved,
+        plan: planEvidence,
+        registry: {
+          planId: localPlan.planId,
+          status: localPlan.status,
+          paymentsDone: localPlan.paymentsDone,
+          payments: localPlan.payments,
+          amountUsdc: formatUnits(localPlan.amountUsdc, 6),
+          amountInPerInstalmentWei: localPlan.amountInPerInstalment.toString(),
+          ceilingUsdc: formatUnits(localPlan.ceiling.ceilingUsdc, 6),
+          nextDueAt: localPlan.nextDueAt,
+          dueNow,
+        },
+        stateFile: paths.plans,
+        next: "run: node dist/cli.js watch --iterations 2",
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+/**
+ * Watch loop: poll the local registry for due instalments and settle
+ * agent-payer plans through the executor (requireDue). The Lasna tick is
+ * observed read-only for logging; settlement is registry-driven, and
+ * foreign-payer plans (legacy #1) are skipped, never touched.
+ */
+async function cmdWatch(iterations: number, intervalMs: number) {
+  const ctx = sepoliaClients();
+  const { account, publicClient, walletClient } = ctx;
+  const { registry, paths } = openRegistry();
+  const wiring = settlementWiring(ctx);
+  const lasna = lasnaClients();
+
+  console.log(`watch: agent ${account.address}, state ${paths.plans}, settlements ${paths.settlements}`);
+  console.log(`watch: kill switch ${killSwitchActive() ? "ON (settlement paused, watcher running)" : "off"}`);
+
+  const results = await runWatch(
+    {
+      registry,
+      agentAddress: account.address,
+      guardrails: guardrailsFromEnv,
+      killSwitch: killSwitchActive,
+      store: new FileSettlementStore(paths.settlements),
+      resolveEns: (name) => resolvePayeeName(name, publicClient),
+      uniswap: { client: uniswapClient(), account, publicClient, walletClient },
+      simulatePay: wiring.simulatePay,
+      transferUsdc: wiring.transferUsdc,
+      getReceipt: wiring.getReceipt,
+      getPayeeUsdcBalance: wiring.getPayeeUsdcBalance,
+      ensureFunding: async (plan) => {
+        const wrap = await ensureWeth(plan.amountInPerInstalment, ctx);
+        jsonLog({ event: "watch-funding", planId: plan.planId, route: wrap.route, wrapTxHash: wrap.wrapTxHash });
+        if (wrap.wrapTxHash) console.log(`wrap: ${wrap.route} tx=${wrap.wrapTxHash} ${EXPLORER}${wrap.wrapTxHash}`);
+      },
+      observe: async () => {
+        const { tick, due } = await readDuePlanIds(lasna.publicClient);
+        jsonLog({
+          event: "lasna-tick",
+          tick: tick.toString(),
+          dueOnChain: due.map((d) => d.toString()),
+          note: "read-only observation; settlement is driven by the local registry",
+        });
+      },
+      log: jsonLog,
+    },
+    { iterations, intervalMs },
+  );
+
+  const settled = results.flatMap((r) => r.settled);
+  for (const s of settled) {
+    console.log(`settled ${s.instalmentKey}: swap ${s.swapTxHash} ${EXPLORER}${s.swapTxHash}`);
+    console.log(`settled ${s.instalmentKey}: pay  ${s.payTxHash} ${EXPLORER}${s.payTxHash}`);
+    console.log(`settled ${s.instalmentKey}: resultHash ${s.resultHash} routing ${s.routing} priceImpact ${s.priceImpact}`);
+  }
+  console.log(
+    JSON.stringify(
+      {
+        polls: results.length,
+        settled: settled.map((s) => ({
+          ...s,
+          swapExplorer: `${EXPLORER}${s.swapTxHash}`,
+          payExplorer: `${EXPLORER}${s.payTxHash}`,
+        })),
+        refused: results.flatMap((r) => r.refused),
+        failed: results.flatMap((r) => r.failed),
+        skipped: results.flatMap((r) => r.skipped),
+      },
+      null,
+      2,
+    ),
+  );
 }
 
 async function main() {
@@ -508,13 +732,23 @@ async function main() {
     case "run-once":
       await runDemo(sentence, true);
       break;
+    case "plan-create": {
+      const dueNow = rest.includes("--due-now");
+      const planSentence = rest.filter((a) => a !== "--due-now").join(" ") || "pay 5 USDC to setpaydemo.eth every week, 4 times";
+      await cmdPlanCreate(planSentence, dueNow);
+      break;
+    }
     case "watch": {
-      const idx = rest.indexOf("--iterations");
-      await cmdWatch(idx >= 0 ? Number(rest[idx + 1] ?? 1) : Number.POSITIVE_INFINITY);
+      const iterIdx = rest.indexOf("--iterations");
+      const intervalIdx = rest.indexOf("--interval-ms");
+      await cmdWatch(
+        iterIdx >= 0 ? Number(rest[iterIdx + 1] ?? 1) : Number.POSITIVE_INFINITY,
+        intervalIdx >= 0 ? Number(rest[intervalIdx + 1] ?? 30_000) : 30_000,
+      );
       break;
     }
     default:
-      console.log("usage: setpay-agent <parse|ens-resolve|ens-register|plans|quote|demo|run-once|watch> [args]");
+      console.log("usage: setpay-agent <parse|ens-resolve|ens-register|plans|quote|demo|run-once|plan-create|watch> [args]");
       process.exitCode = 2;
   }
 }
