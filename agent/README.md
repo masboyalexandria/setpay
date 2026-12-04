@@ -58,6 +58,13 @@ plan discovery, CLI and tests.
 [6] uniswap.ts    POST /check_approval -> POST /quote -> Permit2 EIP-712
                   signature -> POST /swap -> eth_call simulation ->
                   broadcast (calldata byte-for-byte) -> USDC to payee
+        |
+        v
+[7] hedera.ts     Hedera leg (SETPAY_HEDERA=1): HSS HIP-1215 trigger
+                  scheduled at plan creation; HCS audit message per
+                  decision (completed or guardrail-refused); SPRC
+                  receipt transfer per settlement (env-gated).
+                  Failure-isolated — Hedera never blocks settlement
 ```
 
 ## Run it
@@ -65,7 +72,7 @@ plan discovery, CLI and tests.
 ```bash
 cd agent
 npm install
-npm test                       # 86 unit tests (parser, guardrails, routing, plans, executor, watcher)
+npm test                       # 109 unit tests (parser, guardrails, routing, plans, executor, watcher, hedera)
 npm run build
 node dist/cli.js parse "bayar andi.eth 50 USDC tiap Jumat 4 kali"
 node dist/cli.js ens-resolve setpaydemo.eth
@@ -73,6 +80,10 @@ node dist/cli.js plans
 node dist/cli.js demo "pay 5 USDC to setpaydemo.eth every week, 4 times"
 node dist/cli.js plan-create "pay 5 USDC to setpaydemo.eth every week, 4 times" --due-now
 node dist/cli.js watch --iterations 2 --interval-ms 5000
+SETPAY_HEDERA=1 node dist/cli.js watch --iterations 2   # + HCS audit per decision
+node dist/cli.js hedera-status                          # Hedera leg state
+node dist/cli.js hedera-audit 2 0 --wrap <wrapTxHash>   # backfill HCS audit, mirror-verified
+node dist/cli.js hedera-schedule 2 --in-seconds 120 --wait  # HSS trigger + execution proof
 ```
 
 The watcher settles each due instalment autonomously: ENS re-resolution
@@ -116,6 +127,46 @@ Secrets are read from files/env at runtime and never printed or committed:
   resolves via UniversalResolverV2 to the demo payee.
 - Lasna plan: plan #2 created by the agent
   (tx `0xc1c4930334de2da27bf17b424439ae08571351c2ef15c82bec744bc129182cf2`).
+
+## Hedera integration — where to audit
+
+- Module: `agent/src/hedera.ts` (injected EVM/SDK clients; unit tests in
+  `agent/test/hedera.test.mjs` run with fakes, no network). Wiring:
+  executor audit hook in `agent/src/settle.ts` (publishes on COMPLETED
+  and on every guardrail refusal), trigger scheduling in `plan-create`,
+  hook pass-through in `agent/src/watch.ts`, CLI commands
+  `hedera-status` / `hedera-audit` / `hedera-schedule` in
+  `agent/src/cli.ts`.
+- HSS (HIP-1215): `InstalmentTrigger` `0x301c3004a06DF8ACCE661cfb39CdE7B4aCA6D567`
+  (0.0.11730879) schedules `ping()` via `scheduleCall` on `0x16b`.
+  Spike proof: schedule `0.0.11730884` executed at the exact scheduled
+  second, `dueCount` 0 → 1. Measured schedule-create fee 2.5702 HBAR
+  (operator); execution ≈0.12 HBAR paid by the contract. The integrated
+  path preflights the operator balance (minimum 3.1 HBAR incl. Hashio
+  intrinsic headroom) and records the blocker on the plan when short —
+  at integration time the operator held 2.6124 HBAR, so the integrated
+  schedule awaits the same faucet top-up as the HTS leg (checkpoint
+  6 Dec 12:00 WITA). One top-up unblocks both.
+- HCS: topic `0.0.11730908`. Seq 1 = spike demo-run-3 decision. Seq 2
+  (5 Dec, integrated `hedera-audit` path) = watcher instalment plan 2
+  #0 — WRAP `0x6daa4546c4087873f68e514425518d49d2876cfbaf2f7f26b06abac6004589d4`,
+  swap `0xb6ce24dba91add8d2be3e44987eeb896221c46322f3b60a4fb81550c6deb2191`
+  (CLASSIC, price impact 1.92), pay
+  `0x76870cf593ea1e2f2ebd474efee15fc30e0f7354e7739105912f0791aea4578a`,
+  result hash `0x37c34392bb530f2c10eb4d0c48378b2230f6bda96b14c99bd60371d99bf7b4a5`,
+  payee 15 → 20 USDC; submit tx `0.0.11716800@1796404564.730113233`,
+  consensus `1796404569.677113065`, content read back via mirror node.
+  Cost ≈0.015 HBAR per audit message.
+- HTS: SPRC receipt transfer implemented, env-gated OFF
+  (`HEDERA_RECEIPT_TOKEN_ID` unset → typed `not-configured`, no network
+  call). Token create (~21 HBAR) pending faucet top-up; payee account
+  `0.0.11730938` already created. Not claimed as done.
+- Failure isolation: Hedera errors are caught, logged as structured
+  events, and recorded on the settlement/plan record (`hedera.errors`);
+  they never block, delay past their own call, or reverse a settlement.
+  Enable with `SETPAY_HEDERA=1`; the agent key file controls the
+  Hedera operator account `0.0.11716800` (EVM
+  `0xDa73D520b61D41629ae133F4cf0C1d563eD85123`).
 
 ## Guardrails (approve a ceiling, pay per use)
 

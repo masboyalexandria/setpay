@@ -62,7 +62,7 @@ double-pay on the following poll. Full hashes and the build evidence trail are i
 | --- | --- | --- |
 | Where | `src/`, `script/`, `test/` | `agent/` (TypeScript/Node) |
 | What | On-chain substrate: `SetPayVault` plan registry + escrow on Lasna, `SetPaySchedulerV2` Reactive Cron100 callbacks, `SetPayPayout` Sepolia float | Intent parser (EN/ID), ENSv2 pay-by-name, plan discovery + persistent plan registry, due watcher, guardrailed settlement executor, Uniswap API settlement, CLI |
-| Proof | Demo plan #1 ran to completion unattended (below) | Tx table above; 86/86 agent unit tests, 22/22 contract tests |
+| Proof | Demo plan #1 ran to completion unattended (below) | Tx table above; 109/109 agent unit tests, 22/22 contract tests |
 | Changed? | Contracts unchanged by the event work | All of `agent/` is event work |
 
 ### Architecture
@@ -100,6 +100,14 @@ double-pay on the following poll. Full hashes and the build evidence trail are i
 [6] uniswap.ts    POST /check_approval → POST /quote → Permit2 EIP-712
                   signature → POST /swap → eth_call simulation →
                   broadcast (calldata byte-for-byte) → USDC to payee
+        │
+        ▼
+[7] hedera.ts     HSS (HIP-1215) holds the instalment due-time on-chain
+                  (trigger scheduled at plan creation); every decision
+                  — completed or guardrail-refused — is published to
+                  the HCS audit topic; SPRC receipt transfer per
+                  settlement (env-gated until the token exists).
+                  Failure-isolated: Hedera never blocks settlement
 ```
 
 Current state, stated plainly: the `watch` loop settles due instalments
@@ -215,38 +223,67 @@ payment is refused.
 
 ### Hedera leg — scheduled trigger + decision audit trail (Smartest DeFi Agent)
 
-Hedera holds two load-bearing roles in the agent's decision loop, both
-proven on Hedera testnet (evidence: [`docs/HEDERA-SPIKE.md`](docs/HEDERA-SPIKE.md)):
+Hedera is integrated into the agent runtime (`agent/src/hedera.ts`,
+enabled with `SETPAY_HEDERA=1`) in two load-bearing roles, plus a third
+that is code-ready and gated on testnet funding. Evidence trail:
+[`docs/HEDERA-SPIKE.md`](docs/HEDERA-SPIKE.md).
 
-- **HSS Schedule Service (HIP-1215) is the instalment trigger.** The
+- **HSS Schedule Service (HIP-1215) is the instalment trigger.** On plan
+  creation the agent schedules the instalment-0 trigger through the
   `InstalmentTrigger` contract
-  ([`0x301c3004…D567`](https://hashscan.io/testnet/contract/0.0.11730879))
-  scheduled its own `ping()` via `scheduleCall` on the system contract
-  `0x16b` (schedule
-  [`0.0.11730884`](https://hashscan.io/testnet/schedule/0.0.11730884));
-  Hedera executed it at the exact scheduled second with the contract as
-  payer — no off-chain keeper holds the due-time.
+  ([`0x301c3004…D567`](https://hashscan.io/testnet/contract/0.0.11730879)),
+  which calls `scheduleCall` on the HSS system contract `0x16b`; Hedera
+  executes the scheduled `ping()` at the due second with the contract as
+  payer — the due-time is held on-chain, no off-chain keeper remembers
+  it. The agent watches the due event and runs its guardrailed Sepolia
+  settlement. Proven in the spike: schedule
+  [`0.0.11730884`](https://hashscan.io/testnet/schedule/0.0.11730884)
+  executed at the exact scheduled second (`dueCount` 0 → 1).
 - **HCS is the public decision audit trail.** Every instalment decision
-  (parsed intent, guardrail result, quote, swap + pay tx hashes) is
-  written as a consensus message — topic
-  [`0.0.11730908`](https://hashscan.io/testnet/topic/0.0.11730908),
-  sequence 1 carries the real demo-run-3 decision record, mirror-verified.
+  the executor reaches — completed **or guardrail-refused** — is
+  published as one consensus message on topic
+  [`0.0.11730908`](https://hashscan.io/testnet/topic/0.0.11730908)
+  carrying the plan, the guardrail outcome (with refusal code + reason),
+  the Uniswap routing/price-impact, the WRAP/swap/pay tx hashes, the
+  settlement result hash, and the HSS schedule ref. A refusal leaves the
+  same public trail as a payment.
+- **Failure isolation:** a Hedera failure never blocks or reverses a
+  Sepolia settlement. The audit hook runs after the settlement is final,
+  catches its own errors, and records them on the settlement record
+  (`hedera.errors`); scheduling failures are recorded on the plan the
+  same way. Settlement proceeds on the registry schedule regardless.
 - **How the agent decides:** the parser proposes a plan; the executor
   re-resolves the ENS payee, asserts the Uniswap quote (routing,
   price-impact bound, Permit2 ceiling), re-checks caps/allowlists against
   fresh state before broadcast and again before payment, simulates the
-  USDC transfer, and only then settles — refusing (and recording the
-  refusal) on any breach. Ambiguous failures are reconciled against
-  receipts/payee balance before any retry, and a retry only re-runs the
-  payment leg, never the swap.
-- **HTS receipt token (in progress, stated plainly):** the payee account
-  `0.0.11730938` is created; the token-create leg needs ~21 testnet HBAR
-  and waits on a faucet top-up (operator balance 2.63 HBAR at spike end).
-  The finishing script is written and balance-guarded; this section will
-  be updated with the token ID when it lands. Integration of the Hedera
-  module into `agent/` (schedule on plan creation, HCS publish per
-  decision including refusals, receipt transfer per settlement) is the
-  next build step.
+  USDC transfer, and only then settles — refusing (and publishing the
+  refusal to HCS) on any breach. Ambiguous failures are reconciled
+  against receipts/payee balance before any retry, and a retry only
+  re-runs the payment leg, never the swap.
+- **HTS receipt token (code-ready, not yet live — stated plainly):** the
+  SPRC receipt transfer (one per completed settlement) is implemented
+  and env-gated OFF (`HEDERA_RECEIPT_TOKEN_ID` unset → typed
+  `not-configured` result, no network call). The payee account
+  `0.0.11730938` exists; token creation needs ~21 testnet HBAR (fee
+  $1.00 at the testnet rate) and waits on a faucet top-up. Checkpoint:
+  6 Dec 12:00 WITA — if the balance is still below ~22 HBAR, Hedera is
+  not selected as a partner prize and the submission stands on
+  Uniswap + ENS. This section will carry the token ID when it lands.
+
+#### Hedera live proof (testnet, mirror-verified)
+
+| What | Evidence |
+| --- | --- |
+| HSS schedule created (spike) | schedule [`0.0.11730884`](https://hashscan.io/testnet/schedule/0.0.11730884), create tx [`0x4b35d26e…5240`](https://hashscan.io/testnet/transaction/0x4b35d26e168ff59a42b4eb206e38e588cd8b2c830e8aef2f9253488f2dfe5240), measured fee 2.5702 HBAR |
+| HSS execution (spike) | executed at consensus `1796399843.015906409` — the exact scheduled second; `dueCount` 0 → 1, payer = trigger contract (execution ≈0.12 HBAR from its balance) |
+| HCS audit seq 1 (spike) | demo-run-3 decision record, tx [`0.0.11716800@1796399794.541371948`](https://hashscan.io/testnet/transaction/0.0.11716800@1796399794.541371948) |
+| HCS audit seq 2 (integrated code path, 5 Dec) | watcher instalment (plan 2 #0): WRAP `0x6daa4546…`, swap `0xb6ce24db…` (CLASSIC, price impact 1.92), pay `0x76870cf5…`, result hash `0x37c34392…`, payee 15 → 20 USDC — tx [`0.0.11716800@1796404564.730113233`](https://hashscan.io/testnet/transaction/0.0.11716800@1796404564.730113233), consensus `1796404569.677113065`, read back and content-verified via mirror node |
+| Integrated HSS schedule (5 Dec) | **blocked on balance, recorded honestly:** operator 2.6124 HBAR < 3.1 HBAR schedule-create minimum (measured fee 2.5702 + Hashio intrinsic headroom). The integrated `hedera-schedule` path preflights and records the blocker on the plan; one faucet top-up (≥1 HBAR) unblocks it — the same top-up the HTS leg needs |
+
+Per-instalment Hedera cost at testnet rates (measured): HCS audit
+≈0.015 HBAR; HSS schedule-create 2.5702 HBAR (operator) + execution
+≈0.12 HBAR (trigger contract); SPRC transfer ≈0.02 HBAR once the token
+exists. One plan = 1 schedule + N audit messages + N receipt transfers.
 
 ### Run it
 
@@ -255,7 +292,7 @@ tests, Foundry. Everything below runs from a fresh clone.
 
 ```bash
 # 1. Tests — no keys, no network (injected clients)
-cd agent && npm install && npm test        # 86 tests
+cd agent && npm install && npm test        # 109 tests
 cd .. && forge test                        # 22 contract tests
 
 # 2. Parse a sentence — no keys needed
@@ -290,8 +327,14 @@ node dist/cli.js watch --iterations 3         # due-plan polling (30 s cadence)
 Configuration: `SEPOLIA_RPC` (default publicnode), `AGENT_DAILY_CAP_USDC`
 (default 100), `AGENT_AMOUNT_IN_WEI` (default 2000000000000),
 `SETPAY_KILL_SWITCH=1`, `SETPAY_STATE_FILE` (default
-`agent/.setpay-state.json`, gitignored). Secrets are read from files/env
-at runtime and are never printed or committed.
+`agent/.setpay-state.json`, gitignored). Hedera leg: `SETPAY_HEDERA=1`
+enables HSS trigger scheduling + HCS decision audits (testnet; the
+agent key file controls the Hedera operator account `0.0.11716800`);
+`HEDERA_RECEIPT_TOKEN_ID` enables SPRC receipt transfers once the token
+exists. Inspect it with `node dist/cli.js hedera-status`; publish a
+backfill audit with `hedera-audit <planId> <index>`; schedule a trigger
+with `hedera-schedule <planId> --in-seconds 120 --wait`. Secrets are
+read from files/env at runtime and are never printed or committed.
 
 ### Testnet honesty
 
@@ -400,7 +443,7 @@ agent/                  SetPay Agent (ETHGlobal event work, TypeScript)
   src/uniswap.ts        Uniswap API client + swap execution
   src/settle.ts         guardrailed settlement executor
   src/cli.ts            parse / ens-resolve / plans / quote / demo / watch
-  test/                 86 unit tests (no network, injected clients)
+  test/                 109 unit tests (no network, injected clients)
   deployments.sepolia.json  verified Sepolia addresses + sources
 docs/                   BUILD-SPEC.md, BUILD-LOG.md, PITCH.md (plan + evidence)
 FEEDBACK.md             Uniswap API feedback (required for the Uniswap prize)

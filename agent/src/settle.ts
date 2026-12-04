@@ -64,6 +64,12 @@ import {
   type UniswapClient,
 } from "./uniswap.js";
 import type { LocalPlan, PlanStatus } from "./plans.js";
+import {
+  mergeHederaRecord,
+  type HederaAuditHook,
+  type HederaAuditInput,
+  type HederaRecord,
+} from "./hedera.js";
 
 export interface PlanTerms {
   planId: string;
@@ -337,6 +343,7 @@ export interface SettlementRecord {
   payee: string;
   payeeName?: string | null;
   resolvedVia?: string;
+  wrapTxHash?: string;
   swapTxHash?: string;
   payTxHash?: string;
   swapAmountOutUsdc?: bigint;
@@ -348,6 +355,12 @@ export interface SettlementRecord {
   createdAt: number;
   updatedAt: number;
   resultHash?: string;
+  /**
+   * Hedera leg evidence (HSS schedule ref, HCS audit tx/sequence, SPRC
+   * receipt status, errors). Absent when the Hedera leg is disabled;
+   * Hedera failures land in `hedera.errors` and never block settlement.
+   */
+  hedera?: HederaRecord;
 }
 
 export interface SettlementStore {
@@ -614,6 +627,18 @@ export interface ExecuteDueArgs {
   registry?: RegistryLike;
   /** Fresh plan+ledger re-read for the pre-broadcast / pre-pay guardrail re-checks. */
   refreshState?: () => Promise<{ plan: ExecutorPlan; ledger: SettlementLedger } | null>;
+  /** Funding WRAP tx hash (CLI/watch funding step), carried into the audit record. */
+  wrapTxHash?: string;
+  /** HSS schedule ref recorded for this plan (Hedera trigger), carried into the audit record. */
+  hederaScheduleId?: string;
+  /**
+   * Hedera decision-audit hook (HCS publish + SPRC receipt attempt).
+   * Called when settlement reaches COMPLETED or a guardrail refusal.
+   * Failure-isolated by contract: the hook never throws, and any Hedera
+   * failure is recorded on the settlement record — settlement proceeds
+   * regardless. Absent = Hedera leg disabled.
+   */
+  hederaAudit?: HederaAuditHook;
   log?: (event: Record<string, unknown>) => void;
 }
 
@@ -655,6 +680,90 @@ function extractTxHash(err: unknown): string | undefined {
 
 export type ReconcileOutcome = "completed" | "pay-reverted-retryable" | "not-paid-retryable" | "still-pending";
 
+/** Build the Hedera audit input for a settlement record's current state. */
+export function hederaAuditInputFromRecord(
+  record: SettlementRecord,
+  extra: { guardrailCode?: string; guardrailReason?: string; scheduleId?: string; decidedAt: number },
+): HederaAuditInput {
+  const completed = record.status === "COMPLETED";
+  return {
+    planId: record.planId,
+    instalmentIndex: record.instalmentIndex,
+    outcome: completed ? "COMPLETED" : "GUARDRAIL_REFUSED",
+    amountUsdc: record.amountUsdc.toString(),
+    payee: record.payee,
+    payeeName: record.payeeName ?? null,
+    resolvedVia: record.resolvedVia,
+    guardrailCode: extra.guardrailCode,
+    guardrailReason: extra.guardrailReason ?? (completed ? undefined : record.failureReason),
+    routing: record.routing,
+    priceImpact: record.priceImpact,
+    wrapTxHash: record.wrapTxHash,
+    swapTxHash: record.swapTxHash,
+    payTxHash: record.payTxHash,
+    resultHash: record.resultHash,
+    scheduleId: extra.scheduleId ?? record.hedera?.scheduleId,
+    payeeBalanceBeforeUsdc: record.payeeBalanceBeforeUsdc?.toString(),
+    payeeBalanceAfterUsdc:
+      completed && record.payeeBalanceBeforeUsdc !== undefined
+        ? (record.payeeBalanceBeforeUsdc + record.amountUsdc).toString()
+        : undefined,
+    decidedAt: extra.decidedAt,
+  };
+}
+
+/**
+ * Publish the Hedera decision audit for a record that just reached
+ * COMPLETED or a guardrail refusal, and persist the returned evidence
+ * on the record. Failure isolation is enforced twice: the hook never
+ * throws by contract, and this wrapper catches anything anyway — a
+ * Hedera failure is recorded in `record.hedera.errors`, logged, and
+ * settlement proceeds exactly as it would with the leg disabled.
+ */
+export async function publishHederaAudit(args: {
+  record: SettlementRecord;
+  hook?: HederaAuditHook;
+  guardrailCode?: string;
+  guardrailReason?: string;
+  scheduleId?: string;
+  store?: SettlementStore;
+  now?: () => number;
+  log?: (event: Record<string, unknown>) => void;
+}): Promise<void> {
+  const { record, hook } = args;
+  if (!hook) return;
+  const log = args.log ?? (() => {});
+  const now = args.now ?? Date.now;
+  try {
+    const input = hederaAuditInputFromRecord(record, {
+      guardrailCode: args.guardrailCode,
+      guardrailReason: args.guardrailReason,
+      scheduleId: args.scheduleId,
+      decidedAt: now(),
+    });
+    const hedera = await hook(input);
+    record.hedera = mergeHederaRecord(record.hedera, hedera);
+    record.updatedAt = now();
+    args.store?.save(record);
+    log({
+      event: "hedera-audit-recorded",
+      instalmentKey: record.instalmentKey,
+      outcome: input.outcome,
+      hcsSequence: record.hedera.hcsSequence,
+      hcsTx: record.hedera.hcsTx,
+      receiptStatus: record.hedera.receiptStatus,
+      errors: record.hedera.errors,
+    });
+  } catch (err) {
+    // The hook contract says this cannot happen; record it honestly if it does.
+    const reason = `Hedera audit hook threw unexpectedly: ${err instanceof Error ? err.message : String(err)}`;
+    record.hedera = mergeHederaRecord(record.hedera, { errors: [reason] });
+    record.updatedAt = now();
+    args.store?.save(record);
+    log({ event: "hedera-audit-hook-threw", instalmentKey: record.instalmentKey, reason });
+  }
+}
+
 /**
  * Reconcile an uncertain settlement BEFORE any retry: pay-tx receipt first,
  * then payee-balance evidence. Never re-pays on uncertainty.
@@ -665,6 +774,9 @@ export async function reconcileSettlement(args: {
   getPayeeUsdcBalance?: (address: string) => Promise<bigint>;
   store?: SettlementStore;
   registry?: RegistryLike;
+  /** Hedera audit hook; a reconcile-completed settlement publishes its audit too. */
+  hederaAudit?: HederaAuditHook;
+  hederaScheduleId?: string;
   now?: () => number;
   log?: (event: Record<string, unknown>) => void;
 }): Promise<{ outcome: ReconcileOutcome; record: SettlementRecord }> {
@@ -690,7 +802,7 @@ export async function reconcileSettlement(args: {
     });
   };
 
-  const complete = (evidence: string) => {
+  const complete = async (evidence: string) => {
     record.resultHash = settlementResultHash(record);
     transition("COMPLETED", { evidence });
     if (record.swapTxHash && record.payTxHash) {
@@ -702,6 +814,14 @@ export async function reconcileSettlement(args: {
         settledAt: record.updatedAt,
       });
     }
+    await publishHederaAudit({
+      record,
+      hook: args.hederaAudit,
+      scheduleId: args.hederaScheduleId,
+      store: args.store,
+      now,
+      log,
+    });
     log({ event: "reconcile-completed", instalmentKey: record.instalmentKey, evidence, payTxHash: record.payTxHash });
     return { outcome: "completed" as const, record };
   };
@@ -823,6 +943,20 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
           });
         }
       }
+      // Backfill the Hedera audit if this instalment completed before the
+      // leg was enabled (or its first publish failed): the audit trail
+      // should carry every completed decision exactly once.
+      if (args.hederaAudit && !record.hedera?.hcsSequence) {
+        if (args.wrapTxHash && !record.wrapTxHash) record.wrapTxHash = args.wrapTxHash;
+        await publishHederaAudit({
+          record,
+          hook: args.hederaAudit,
+          scheduleId: args.hederaScheduleId,
+          store,
+          now,
+          log,
+        });
+      }
       return { ...resultFromRecord(record, args.ledger, plan.paymentsDone), idempotentReplay: true };
     }
     // Only uncertain states reconcile. A FAILED record (e.g. pay tx known
@@ -838,6 +972,8 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
         getPayeeUsdcBalance: args.getPayeeUsdcBalance,
         store,
         registry: args.registry,
+        hederaAudit: args.hederaAudit,
+        hederaScheduleId: args.hederaScheduleId,
         now,
         log,
       });
@@ -875,6 +1011,7 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
       amountUsdc: amount,
       payee: plan.payee,
       payeeName: plan.payeeName ?? null,
+      wrapTxHash: args.wrapTxHash,
       createdAt: now(),
       updatedAt: now(),
     };
@@ -950,6 +1087,18 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
     if (err instanceof GuardrailRejection) {
       record.failureReason = err.message;
       transition("GUARDRAIL_REFUSED", { code: err.code, reason: err.message });
+      // A refusal is a decision: it gets the same public HCS audit trail
+      // as a payment (failure-isolated — the refusal stands either way).
+      await publishHederaAudit({
+        record,
+        hook: args.hederaAudit,
+        guardrailCode: err.code,
+        guardrailReason: err.message,
+        scheduleId: args.hederaScheduleId,
+        store,
+        now,
+        log,
+      });
     }
     throw err;
   }
@@ -1021,6 +1170,20 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
         ...(err instanceof GuardrailRejection ? { code: err.code } : {}),
       });
       args.registry?.recordInstalmentFailure(plan.planId, { instalmentIndex, status: "failed" });
+      // Quote-assertion / routing rejections are guardrail decisions:
+      // publish the refusal audit before rethrowing (failure-isolated).
+      if (err instanceof GuardrailRejection || err instanceof RoutingRejection) {
+        await publishHederaAudit({
+          record,
+          hook: args.hederaAudit,
+          guardrailCode: err instanceof GuardrailRejection ? err.code : "ROUTING_REJECTED",
+          guardrailReason: record.failureReason,
+          scheduleId: args.hederaScheduleId,
+          store,
+          now,
+          log,
+        });
+      }
       // executeSwapViaApi asserts routing before the assertQuote hook;
       // normalize its rejection into the executor's guardrail vocabulary.
       if (err instanceof RoutingRejection) throw new GuardrailRejection("ROUTING_REJECTED", err.message);
@@ -1054,6 +1217,16 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
         swapTxHash: record.swapTxHash,
         swapAmountOutUsdc: record.swapAmountOutUsdc,
       });
+      await publishHederaAudit({
+        record,
+        hook: args.hederaAudit,
+        guardrailCode: "INSUFFICIENT_SWAP_OUTPUT",
+        guardrailReason: record.failureReason,
+        scheduleId: args.hederaScheduleId,
+        store,
+        now,
+        log,
+      });
       throw new GuardrailRejection(
         "INSUFFICIENT_SWAP_OUTPUT",
         `swap output ${record.swapAmountOutUsdc} USDC is below instalment ${amount} — refusing a partial payment (swap proceeds stay in agent escrow)`,
@@ -1083,6 +1256,16 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
         swapTxHash: record.swapTxHash,
         swapAmountOutUsdc: record.swapAmountOutUsdc,
       });
+      await publishHederaAudit({
+        record,
+        hook: args.hederaAudit,
+        guardrailCode: err.code,
+        guardrailReason: err.message,
+        scheduleId: args.hederaScheduleId,
+        store,
+        now,
+        log,
+      });
     }
     throw err;
   }
@@ -1097,6 +1280,16 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
       status: "failed",
       swapTxHash: record.swapTxHash,
       swapAmountOutUsdc: record.swapAmountOutUsdc,
+    });
+    await publishHederaAudit({
+      record,
+      hook: args.hederaAudit,
+      guardrailCode: "SIMULATION_FAILED",
+      guardrailReason: record.failureReason,
+      scheduleId: args.hederaScheduleId,
+      store,
+      now,
+      log,
     });
     throw new GuardrailRejection("SIMULATION_FAILED", record.failureReason);
   }
@@ -1123,6 +1316,8 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
       getPayeeUsdcBalance: args.getPayeeUsdcBalance,
       store,
       registry: args.registry,
+      hederaAudit: args.hederaAudit,
+      hederaScheduleId: args.hederaScheduleId,
       now,
       log,
     });
@@ -1150,6 +1345,17 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
     amountUsdc: amount,
     settledAt: record.updatedAt,
   });
+  // The settlement is final before Hedera is touched: publish the HCS
+  // decision audit (+ SPRC receipt attempt) failure-isolated, so a
+  // Hedera failure can never block or reverse the payment above.
+  await publishHederaAudit({
+    record,
+    hook: args.hederaAudit,
+    scheduleId: args.hederaScheduleId,
+    store,
+    now,
+    log,
+  });
   const ledger: SettlementLedger = {
     spentTodayUsdc: args.ledger.spentTodayUsdc + amount,
     paidUnderPlanUsdc: args.ledger.paidUnderPlanUsdc + amount,
@@ -1164,6 +1370,14 @@ export async function executeDueInstalment(args: ExecuteDueArgs): Promise<Execut
     payee: payTo,
     paymentsDone: instalmentIndex + 1,
     resultHash: record.resultHash,
+    ...(record.hedera
+      ? {
+          hederaHcsSequence: record.hedera.hcsSequence,
+          hederaHcsTx: record.hedera.hcsTx,
+          hederaReceiptStatus: record.hedera.receiptStatus,
+          hederaErrors: record.hedera.errors,
+        }
+      : {}),
   });
   return resultFromRecord(record, ledger, instalmentIndex + 1);
 }

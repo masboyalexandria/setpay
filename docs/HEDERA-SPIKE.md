@@ -103,3 +103,74 @@ Action items (urutan dampak):
 **Belum:** token SPRC + asosiasi + transfer (menunggu HBAR, kode siap); integrasi kaki Hedera ke runtime agen (jadwal→settlement otomatis end-to-end — spike membuktikan primitifnya, wiring-nya kerja 5–6 Des); klaim apa pun soal mainnet/revenue (tidak dikejar, sesuai §10.3 BUILD-SPEC).
 
 *Data mentah: `hedera-spike/results.json`. Kontrak: `hedera-spike/InstalmentTrigger.sol`. Skrip: `leg1-hss.mjs`, `leg1-verify.mjs`, `leg2-hcs.mjs`, `leg3a-account.mjs`, `leg3b-token.mjs`.*
+
+---
+
+## Addendum integrasi 5 Des 2026 — modul Hedera masuk runtime agen
+
+Action item 2 + 3 di §6 selesai. Modul `agent/src/hedera.ts` terintegrasi
+(`SETPAY_HEDERA=1`): schedule HSS saat plan dibuat (`plan-create` +
+`hedera-schedule`), audit HCS per keputusan instalment termasuk
+penolakan guardrail (hook executor di `settle.ts`, diteruskan watcher),
+transfer SPRC per settlement sukses (env-gated, lihat bawah). Semua
+kegagalan Hedera terisolasi: dicatat di record settlement/plan
+(`hedera.errors`), tidak pernah memblokir atau membatalkan settlement
+Sepolia. Tes: agent **109/109 hijau** (86 lama + 23 Hedera baru,
+injected-client tanpa network: isi pesan audit completed+refused,
+isolasi kegagalan, jalur HTS not-configured, pembentukan request
+schedule + preflight saldo); forge 22/22.
+
+### Bukti live integrasi
+
+- **HCS seq 2 (jalur kode terintegrasi, `hedera-audit 2 0`):** audit
+  instalment watcher plan 2 #0 — WRAP `0x6daa4546…`, swap `0xb6ce24db…`
+  (CLASSIC, priceImpact 1.92), pay `0x76870cf5…`, result hash
+  `0x37c34392…`, payee 15→20 USDC. Submit tx
+  [`0.0.11716800@1796404564.730113233`](https://hashscan.io/testnet/transaction/0.0.11716800@1796404564.730113233),
+  consensus `1796404569.677113065`, isi terbaca ulang + terverifikasi
+  cocok via mirror node. Biaya 0,0145 HBAR. Topik kini 2 pesan.
+- **HSS schedule terintegrasi: TERBLOKIR SALDO (dicatat apa adanya).**
+  Koreksi biaya terukur dari mirror node (menggantikan atribusi §5):
+  deploy 0,5919 + fund 0,0371 (+2 HBAR nilai) + **schedule-create
+  2,5702 HBAR** (1.460.357 gas; total leg HSS tetap 5,199). Hashio
+  menuntut saldo ≥ gasLimit × gasPrice (~3,06 HBAR pada harga gas 5
+  Des) sebelum kirim. Saldo operator 2,6124 HBAR < minimum preflight
+  3,1 HBAR → `hedera-schedule` mencatat blokirnya di record plan 2
+  tanpa mengirim tx yang pasti gagal. Jalur kodenya sendiri terbukti
+  oleh spike (schedule 0.0.11730884 dieksekusi tepat waktu) + unit
+  test; yang kurang hanya ~0,5–1 HBAR saldo.
+- **HTS:** tetap belum (token create ≈21 HBAR). Kode transfer SPRC
+  sudah masuk modul (`transferReceiptToken`, env-gated OFF:
+  `HEDERA_RECEIPT_TOKEN_ID` belum diset → hasil typed
+  `not-configured`, tanpa panggilan network). Tidak diklaim selesai.
+
+### Membuka blokir (satu top-up membuka HSS + HTS)
+
+Klaim faucet Mas (portal.hedera.com/faucet → alamat agen → RECEIVE):
++10 HBAR saja cukup untuk schedule terintegrasi (saldo ±12,6); untuk
+HTS penuh perlu total ≥22 HBAR (klaim 5 Des + 6 Des pagi bila
+10/klaim). Sesudah top-up:
+
+```bash
+cd agent
+node dist/cli.js hedera-schedule 2 --in-seconds 120 --wait   # bukti HSS terintegrasi
+node ~/workspace/ethglobal-agentic-markets/hedera-spike/leg3b-token.mjs  # token SPRC
+# lalu set HEDERA_RECEIPT_TOKEN_ID=<tokenId> untuk transfer per settlement
+```
+
+**Checkpoint tetap: saldo <22 HBAR pada 6 Des 12:00 WITA → verdict
+berbalik DO NOT SELECT** (submit Uniswap+ENS saja). Dengan top-up:
+schedule terintegrasi + SPRC lengkap, lalu jalankan ulang validator
+(action item 5) sebelum submit.
+
+### Biaya terukur per operasi (testnet, mirror node)
+
+| Operasi | Biaya |
+|---|---|
+| Deploy InstalmentTrigger | 0,5919 HBAR |
+| Schedule-create (scheduleCall) | 2,5702 HBAR (operator) |
+| Eksekusi terjadwal ping() | ≈0,12 HBAR (saldo kontrak; sisa kontrak 1,8815) |
+| Topic create HCS | 0,6223 HBAR (sekali) |
+| Pesan audit HCS | 0,0123–0,0145 HBAR |
+| Token create SPRC | ≈20,7 HBAR (menunggu top-up) |
+| Total terpakai integrasi run ini | 0,0145 HBAR (saldo operator akhir 2,6124) |

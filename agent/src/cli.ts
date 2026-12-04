@@ -20,6 +20,24 @@
 //                                 executor (requireDue, dedup planId:index,
 //                                 transition logging). Foreign-payer plans
 //                                 (legacy #1) are skipped, never touched.
+//   hedera-status                 Hedera leg state: operator + contract HBAR,
+//                                 HSS dueCount, HCS topic sequences, SPRC status
+//   hedera-audit <planId> <index> [--wrap <hash>] [--schedule <id>] [--code <CODE>]
+//                                 publish the HCS decision audit for an existing
+//                                 settlement record, read it back from the
+//                                 mirror node, and record the evidence
+//   hedera-schedule <planId> [--in-seconds N] [--wait]
+//                                 schedule the HSS instalment trigger for a
+//                                 plan's next instalment (default: its due
+//                                 time; --in-seconds overrides for demos);
+//                                 --wait polls until HSS executes it and
+//                                 prints the mirror-node execution proof
+//
+// Hedera leg (SETPAY_HEDERA=1): plan-create schedules the HSS trigger for
+// instalment 0; every settlement decision (completed or guardrail-refused)
+// publishes an HCS audit message; SPRC receipt transfers run when
+// HEDERA_RECEIPT_TOKEN_ID is set (token create pending faucet top-up).
+// Hedera failures are logged + recorded and never block settlement.
 //
 // Secrets are read from files/env at runtime and never printed:
 //   AGENT_KEY_FILE        (default ~/workspace/frantic-and-agents/ethglobal-agent-sepolia-key.txt)
@@ -46,8 +64,25 @@ import {
   executorPlanFromLocal,
   FileSettlementStore,
   GuardrailRejection,
+  hederaAuditInputFromRecord,
+  publishHederaAudit,
+  instalmentKey,
   type PlanTerms,
 } from "./settle.js";
+import {
+  createHederaDeps,
+  createHederaAuditHook,
+  hederaConfigFromEnv,
+  scheduleInstalmentTrigger,
+  readHederaStatus,
+  readAuditMessage,
+  readScheduleExecution,
+  hashscanTx,
+  hashscanSchedule,
+  hashscanTopic,
+  hashscanContract,
+  type HederaDeps,
+} from "./hedera.js";
 import { resolvePayeeName, registerEnsV2Name, repairEnsV2Resolver, EnsRejection } from "./ens.js";
 import {
   readPlans,
@@ -140,6 +175,57 @@ function guardrailsFromEnv() {
     dailyCapUsdc: parseUnits(process.env.AGENT_DAILY_CAP_USDC ?? "100", 6),
     killSwitch: killSwitchActive(),
   };
+}
+
+/**
+ * Hedera leg context (SETPAY_HEDERA=1). The agent operational key file
+ * controls both the Sepolia wallet and the Hedera EVM account; the key
+ * is read here and handed to the client factories — never printed.
+ * Returns null when the leg is disabled: callers then wire nothing and
+ * settlement runs exactly as before. `force` is for the explicit
+ * hedera-* commands, whose invocation is itself the opt-in.
+ */
+function hederaContext(force = false): { deps: HederaDeps; close: () => void } | null {
+  const config = hederaConfigFromEnv();
+  if (force) config.enabled = true;
+  if (!config.enabled) return null;
+  const privateKey = readSecretFile("AGENT_KEY_FILE", "~/workspace/frantic-and-agents/ethglobal-agent-sepolia-key.txt");
+  return createHederaDeps({ config, privateKey, log: jsonLog });
+}
+
+/**
+ * Schedule the HSS instalment trigger for a plan's next instalment and
+ * record the evidence on the plan. Failure-isolated: scheduling
+ * problems are logged + recorded on the plan, never thrown — plan
+ * creation and settlement proceed on the registry schedule regardless.
+ */
+async function maybeScheduleHederaTrigger(
+  registry: PlanRegistry,
+  planId: string,
+  dueAtMs: number,
+  hedera: { deps: HederaDeps } | null,
+): Promise<void> {
+  if (!hedera) return;
+  try {
+    const result = await scheduleInstalmentTrigger({ evm: hedera.deps.evm, dueAtMs, log: jsonLog });
+    registry.recordHederaSchedule(planId, result.record);
+    if (result.ok) {
+      console.log(
+        `hedera: HSS trigger scheduled for plan ${planId} — schedule ${result.record.scheduleId} at ${new Date((result.expirySecond ?? 0) * 1000).toISOString()} ${hashscanSchedule(result.record.scheduleId ?? "")}`,
+      );
+    } else {
+      console.log(`hedera: HSS trigger not scheduled for plan ${planId}: ${result.record.errors.join("; ")}`);
+    }
+  } catch (err) {
+    // scheduleInstalmentTrigger is failure-isolated by contract; this is belt-and-braces.
+    const reason = `HSS schedule wiring failed: ${err instanceof Error ? err.message : String(err)}`;
+    jsonLog({ event: "hedera-schedule-wiring-failed", planId, reason });
+    try {
+      registry.recordHederaSchedule(planId, { errors: [reason] });
+    } catch {
+      // plan vanished — nothing to record on
+    }
+  }
 }
 
 /** Chain wiring shared by demo/run-once and the watcher. */
@@ -337,6 +423,14 @@ async function runDemo(sentence: string, settleNow: boolean) {
       onChainPlanId: planId === "local" ? undefined : planId,
     });
     console.log(`registry: plan ${planId} recorded (ceiling ${formatUnits(localPlan.ceiling.ceilingUsdc, 6)} USDC approved, pay per use)`);
+    // Hedera leg: schedule the HSS trigger for instalment 0's due time.
+    const hederaForPlan = hederaContext();
+    try {
+      await maybeScheduleHederaTrigger(registry, planId, localPlan.instalments[0]?.dueAt ?? Date.now(), hederaForPlan);
+    } finally {
+      hederaForPlan?.close();
+    }
+    localPlan = registry.getPlan(planId) ?? localPlan;
   }
   evidence.registry = {
     planId: localPlan.planId,
@@ -421,6 +515,9 @@ async function runDemo(sentence: string, settleNow: boolean) {
   // Full executor: ENS re-resolution -> guardrails -> quote assertions
   // (routing/price-impact/Permit2 ceiling) -> swap -> pay simulation ->
   // pay -> registry record, with reconcile-before-retry on any failure.
+  // Hedera leg (SETPAY_HEDERA=1): the decision audit publishes to HCS
+  // after COMPLETED / on refusal, failure-isolated from settlement.
+  const hedera = hederaContext();
   const settled = await executeDueInstalment({
     plan: executorPlanFromLocal(localPlan),
     guardrails,
@@ -433,6 +530,9 @@ async function runDemo(sentence: string, settleNow: boolean) {
     getPayeeUsdcBalance,
     store: new FileSettlementStore(paths.settlements),
     registry,
+    wrapTxHash: wrap.wrapTxHash,
+    hederaScheduleId: localPlan.hedera?.scheduleId,
+    hederaAudit: hedera ? createHederaAuditHook(hedera.deps) : undefined,
     refreshState: async () => {
       const fresh = registry.getPlan(planId);
       if (!fresh) return null;
@@ -446,6 +546,7 @@ async function runDemo(sentence: string, settleNow: boolean) {
     },
     log: jsonLog,
   });
+  hedera?.close();
 
   // Public RPC reads can lag a block behind the receipt; re-read until the
   // payment is visible (bounded) so the evidence never prints a stale 0.
@@ -475,6 +576,15 @@ async function runDemo(sentence: string, settleNow: boolean) {
     amountPaidUsdc: formatUnits(settled.amountPaidUsdc, 6),
     payeeUsdcBefore: formatUnits(payeeBefore, 6),
     payeeUsdcAfter: formatUnits(payeeAfter, 6),
+    hedera: settled.record.hedera
+      ? {
+          ...settled.record.hedera,
+          ...(settled.record.hedera.hcsTx ? { hcsHashscan: hashscanTx(settled.record.hedera.hcsTx) } : {}),
+          ...(settled.record.hedera.scheduleId
+            ? { scheduleHashscan: hashscanSchedule(settled.record.hedera.scheduleId) }
+            : {}),
+        }
+      : null,
     note: "Sepolia testnet: pool price is unrealistic; instalment size is tiny by design. Amounts are testnet tokens.",
   };
   console.log(`swap tx: ${settled.swapTxHash} ${EXPLORER}${settled.swapTxHash}`);
@@ -541,12 +651,23 @@ async function cmdPlanCreate(sentence: string, dueNow: boolean) {
   const amountInPerInstalment = BigInt(process.env.AGENT_AMOUNT_IN_WEI ?? "2000000000000");
   const amountUsdc = intent.tokenSymbol === "USDC" ? intent.amountWei : parseUnits("5", 6);
   const { registry, paths } = openRegistry();
-  const existing = registry.getPlan(planId);
+  let existing = registry.getPlan(planId);
   if (existing) {
     if (dueNow && existing.nextDueAt !== null && existing.nextDueAt > Date.now()) {
       throw new Error(
         `plan ${planId} already exists and instalment ${existing.paymentsDone} is not due until ${new Date(existing.nextDueAt).toISOString()} — use a different amount/sentence for a fresh due-now plan`,
       );
+    }
+    // Hedera leg backfill: an existing plan without an HSS trigger gets
+    // one for its next instalment (failure-isolated, recorded on plan).
+    const hederaExisting = hederaContext();
+    try {
+      if (hederaExisting && !existing.hedera?.scheduleId && existing.status === "active" && existing.nextDueAt !== null) {
+        await maybeScheduleHederaTrigger(registry, planId, existing.nextDueAt, hederaExisting);
+        existing = registry.getPlan(planId) ?? existing;
+      }
+    } finally {
+      hederaExisting?.close();
     }
     console.log(`registry: plan ${planId} already recorded (${existing.paymentsDone}/${existing.payments} settled, status ${existing.status})`);
     console.log(
@@ -565,6 +686,7 @@ async function cmdPlanCreate(sentence: string, dueNow: boolean) {
             ceilingUsdc: formatUnits(existing.ceiling.ceilingUsdc, 6),
             nextDueAt: existing.nextDueAt,
             dueNow: existing.nextDueAt !== null && existing.nextDueAt <= Date.now(),
+            hedera: existing.hedera ?? null,
           },
           stateFile: paths.plans,
         },
@@ -575,7 +697,7 @@ async function cmdPlanCreate(sentence: string, dueNow: boolean) {
     return;
   }
 
-  const localPlan = registry.createPlan({
+  let localPlan = registry.createPlan({
     intent,
     resolvedPayee: resolved.address,
     payer: account.address,
@@ -593,6 +715,15 @@ async function cmdPlanCreate(sentence: string, dueNow: boolean) {
     onChainPlanId: planId === "local" ? undefined : planId,
     firstDueAt: dueNow ? Date.now() : undefined,
   });
+  // Hedera leg: schedule the HSS trigger for instalment 0's due time
+  // (due-now plans schedule ~120 s out; see scheduleInstalmentTrigger).
+  const hedera = hederaContext();
+  try {
+    await maybeScheduleHederaTrigger(registry, planId, localPlan.instalments[0]?.dueAt ?? Date.now(), hedera);
+  } finally {
+    hedera?.close();
+  }
+  localPlan = registry.getPlan(planId) ?? localPlan;
   console.log(
     `registry: plan ${planId} recorded (ceiling ${formatUnits(localPlan.ceiling.ceilingUsdc, 6)} USDC approved, pay per use; instalment 0 due ${localPlan.nextDueAt !== null ? new Date(localPlan.nextDueAt).toISOString() : "never"})`,
   );
@@ -614,6 +745,7 @@ async function cmdPlanCreate(sentence: string, dueNow: boolean) {
           ceilingUsdc: formatUnits(localPlan.ceiling.ceilingUsdc, 6),
           nextDueAt: localPlan.nextDueAt,
           dueNow,
+          hedera: localPlan.hedera ?? null,
         },
         stateFile: paths.plans,
         next: "run: node dist/cli.js watch --iterations 2",
@@ -639,6 +771,8 @@ async function cmdWatch(iterations: number, intervalMs: number) {
 
   console.log(`watch: agent ${account.address}, state ${paths.plans}, settlements ${paths.settlements}`);
   console.log(`watch: kill switch ${killSwitchActive() ? "ON (settlement paused, watcher running)" : "off"}`);
+  const hedera = hederaContext();
+  console.log(`watch: hedera leg ${hedera ? "ON (HCS audit per decision, failure-isolated)" : "off (SETPAY_HEDERA=1 to enable)"}`);
 
   const results = await runWatch(
     {
@@ -653,10 +787,12 @@ async function cmdWatch(iterations: number, intervalMs: number) {
       transferUsdc: wiring.transferUsdc,
       getReceipt: wiring.getReceipt,
       getPayeeUsdcBalance: wiring.getPayeeUsdcBalance,
+      hederaAudit: hedera ? createHederaAuditHook(hedera.deps) : undefined,
       ensureFunding: async (plan) => {
         const wrap = await ensureWeth(plan.amountInPerInstalment, ctx);
         jsonLog({ event: "watch-funding", planId: plan.planId, route: wrap.route, wrapTxHash: wrap.wrapTxHash });
         if (wrap.wrapTxHash) console.log(`wrap: ${wrap.route} tx=${wrap.wrapTxHash} ${EXPLORER}${wrap.wrapTxHash}`);
+        return { wrapTxHash: wrap.wrapTxHash };
       },
       observe: async () => {
         const { tick, due } = await readDuePlanIds(lasna.publicClient);
@@ -672,11 +808,17 @@ async function cmdWatch(iterations: number, intervalMs: number) {
     { iterations, intervalMs },
   );
 
+  hedera?.close();
   const settled = results.flatMap((r) => r.settled);
   for (const s of settled) {
     console.log(`settled ${s.instalmentKey}: swap ${s.swapTxHash} ${EXPLORER}${s.swapTxHash}`);
     console.log(`settled ${s.instalmentKey}: pay  ${s.payTxHash} ${EXPLORER}${s.payTxHash}`);
     console.log(`settled ${s.instalmentKey}: resultHash ${s.resultHash} routing ${s.routing} priceImpact ${s.priceImpact}`);
+    if (s.hedera?.hcsTx) {
+      console.log(`settled ${s.instalmentKey}: hedera HCS audit seq ${s.hedera.hcsSequence} tx ${s.hedera.hcsTx} ${hashscanTx(s.hedera.hcsTx)} (receipt: ${s.hedera.receiptStatus ?? "n/a"})`);
+    } else if (s.hedera) {
+      console.log(`settled ${s.instalmentKey}: hedera audit not published: ${s.hedera.errors.join("; ")}`);
+    }
   }
   console.log(
     JSON.stringify(
@@ -695,6 +837,205 @@ async function cmdWatch(iterations: number, intervalMs: number) {
       2,
     ),
   );
+}
+
+/** Hedera leg state: balances, HSS dueCount, HCS sequences, SPRC status. */
+async function cmdHederaStatus() {
+  const hedera = hederaContext(true);
+  if (!hedera) throw new Error("hedera context unavailable");
+  try {
+    const config = hederaConfigFromEnv();
+    const status = await readHederaStatus({
+      evm: hedera.deps.evm,
+      mirrorBase: config.mirrorBase,
+      receiptTokenId: config.receiptTokenId,
+    });
+    console.log(
+      JSON.stringify(
+        {
+          ...status,
+          contractHashscan: hashscanContract(status.contractId),
+          topicHashscan: hashscanTopic(status.topicId),
+          note: "Hedera testnet. HTS SPRC receipt token is code-ready and env-gated OFF until the token is created after a faucet top-up (checkpoint 6 Dec 12:00 WITA).",
+        },
+        null,
+        2,
+      ),
+    );
+  } finally {
+    hedera.close();
+  }
+}
+
+/**
+ * Publish the HCS decision audit for an existing settlement record
+ * (backfill / live-proof path), record the evidence on the record, and
+ * read the message back from the mirror node to verify its content.
+ */
+async function cmdHederaAudit(planId: string, index: number, opts: { wrap?: string; schedule?: string; code?: string }) {
+  const { registry, paths } = openRegistry();
+  const store = new FileSettlementStore(paths.settlements);
+  const key = instalmentKey(planId, index);
+  const record = store.get(key);
+  if (!record) throw new Error(`no settlement record ${key} in ${paths.settlements} — settle the instalment first`);
+  if (record.status !== "COMPLETED" && record.status !== "GUARDRAIL_REFUSED" && record.status !== "FAILED") {
+    throw new Error(`settlement ${key} is ${record.status} — audit publishes on COMPLETED or a guardrail refusal`);
+  }
+  if (opts.wrap && !record.wrapTxHash) record.wrapTxHash = opts.wrap;
+  const plan = registry.getPlan(planId);
+  const scheduleId = opts.schedule ?? plan?.hedera?.scheduleId ?? record.hedera?.scheduleId;
+
+  const hedera = hederaContext(true);
+  if (!hedera) throw new Error("hedera context unavailable");
+  try {
+    const balanceBefore = await hedera.deps.sdk.operatorBalanceHbar();
+    await publishHederaAudit({
+      record,
+      hook: createHederaAuditHook(hedera.deps),
+      guardrailCode: opts.code,
+      scheduleId,
+      store,
+      log: jsonLog,
+    });
+    const balanceAfter = await hedera.deps.sdk.operatorBalanceHbar();
+    const saved = store.get(key);
+    if (!saved?.hedera?.hcsSequence) {
+      console.log(
+        JSON.stringify(
+          { instalmentKey: key, published: false, hedera: saved?.hedera ?? null, hbarBefore: balanceBefore, hbarAfter: balanceAfter },
+          null,
+          2,
+        ),
+      );
+      throw new Error(`HCS audit for ${key} did not publish: ${(saved?.hedera?.errors ?? []).join("; ")}`);
+    }
+    // Verify on the judge-visible surface: mirror-node read-back.
+    let mirrorCheck: Record<string, unknown> | null = null;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        const readBack = await readAuditMessage({ topicId: hedera.deps.topicId, sequence: saved.hedera.hcsSequence });
+        const msg = readBack.message;
+        mirrorCheck = {
+          consensusTimestamp: readBack.consensusTimestamp,
+          planId: msg.plan?.planId,
+          instalmentIndex: msg.plan?.instalmentIndex,
+          decision: msg.decision,
+          swapTx: msg.settlement?.swapTx ?? null,
+          payTx: msg.settlement?.payTx ?? null,
+          resultHash: msg.settlement?.resultHash ?? null,
+          matchesRecord:
+            String(msg.plan?.planId) === record.planId &&
+            Number(msg.plan?.instalmentIndex) === record.instalmentIndex &&
+            (record.status !== "COMPLETED" ||
+              (msg.settlement?.swapTx === record.swapTxHash && msg.settlement?.payTx === record.payTxHash)),
+        };
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    }
+    console.log(
+      JSON.stringify(
+        {
+          instalmentKey: key,
+          published: true,
+          topicId: hedera.deps.topicId,
+          hcsSequence: saved.hedera.hcsSequence,
+          hcsTx: saved.hedera.hcsTx,
+          hcsHashscan: saved.hedera.hcsTx ? hashscanTx(saved.hedera.hcsTx) : null,
+          topicHashscan: hashscanTopic(hedera.deps.topicId),
+          receiptStatus: saved.hedera.receiptStatus ?? null,
+          errors: saved.hedera.errors,
+          hbarBefore: balanceBefore,
+          hbarAfter: balanceAfter,
+          hbarSpent: Number((balanceBefore - balanceAfter).toFixed(8)),
+          mirrorReadBack: mirrorCheck,
+          auditInput: hederaAuditInputFromRecord(record, { scheduleId, decidedAt: Date.now() }),
+        },
+        null,
+        2,
+      ),
+    );
+  } finally {
+    hedera.close();
+  }
+}
+
+/**
+ * Schedule the HSS instalment trigger for a plan's next instalment.
+ * Default due time = the instalment's registry dueAt; --in-seconds
+ * overrides it (demo/video pattern: trigger ~120 s out so the HSS
+ * execution is observable live). --wait polls dueCount until HSS
+ * executes the scheduled ping, then prints mirror-node proof.
+ */
+async function cmdHederaSchedule(planId: string, opts: { inSeconds?: number; wait: boolean }) {
+  const { registry } = openRegistry();
+  const plan = registry.getPlan(planId);
+  if (!plan) throw new Error(`plan ${planId} not found in the registry`);
+  const next = plan.instalments.find((i) => i.index === plan.paymentsDone);
+  const dueAtMs = opts.inSeconds !== undefined ? Date.now() + opts.inSeconds * 1000 : (next?.dueAt ?? plan.nextDueAt);
+  if (dueAtMs === null || dueAtMs === undefined) throw new Error(`plan ${planId} has no next instalment due time`);
+
+  const hedera = hederaContext(true);
+  if (!hedera) throw new Error("hedera context unavailable");
+  try {
+    const balanceBefore = await hedera.deps.sdk.operatorBalanceHbar();
+    const dueBefore = await hedera.deps.evm.dueCount();
+    const result = await scheduleInstalmentTrigger({ evm: hedera.deps.evm, dueAtMs, log: jsonLog });
+    registry.recordHederaSchedule(planId, result.record);
+    if (!result.ok || !result.record.scheduleId || result.expirySecond === undefined) {
+      console.log(JSON.stringify({ planId, scheduled: false, hedera: result.record }, null, 2));
+      throw new Error(`HSS schedule for plan ${planId} failed: ${result.record.errors.join("; ")}`);
+    }
+    const scheduleId = result.record.scheduleId;
+    const expirySecond = result.expirySecond;
+    console.log(`hedera: schedule ${scheduleId} created, executes at ${new Date(expirySecond * 1000).toISOString()} ${hashscanSchedule(scheduleId)}`);
+
+    let execution: Record<string, unknown> | null = null;
+    if (opts.wait) {
+      const deadline = Date.now() + 8 * 60_000;
+      let due = dueBefore;
+      while (Date.now() < deadline) {
+        due = await hedera.deps.evm.dueCount();
+        jsonLog({ event: "hedera-schedule-wait", scheduleId, dueCount: due.toString(), dueBefore: dueBefore.toString() });
+        if (due > dueBefore) break;
+        await new Promise((r) => setTimeout(r, 10_000));
+      }
+      if (due <= dueBefore) throw new Error(`scheduled call ${scheduleId} did not execute within the wait window (dueCount still ${due})`);
+      const proof = await readScheduleExecution({ scheduleId, expirySecond });
+      execution = {
+        dueCountBefore: dueBefore.toString(),
+        dueCountAfter: due.toString(),
+        lastDueAt: (await hedera.deps.evm.lastDueAt()).toString(),
+        ...proof,
+      };
+    }
+    const balanceAfter = await hedera.deps.sdk.operatorBalanceHbar();
+    console.log(
+      JSON.stringify(
+        {
+          planId,
+          instalmentIndex: plan.paymentsDone,
+          scheduled: true,
+          scheduleId,
+          scheduleTx: result.record.scheduleTx,
+          scheduleTxHashscan: result.record.scheduleTx ? hashscanTx(result.record.scheduleTx) : null,
+          scheduleHashscan: hashscanSchedule(scheduleId),
+          expirySecond,
+          expiryIso: new Date(expirySecond * 1000).toISOString(),
+          execution,
+          hbarBefore: balanceBefore,
+          hbarAfter: balanceAfter,
+          hbarSpentOperator: Number((balanceBefore - balanceAfter).toFixed(8)),
+          note: "Execution is paid by the InstalmentTrigger contract balance (scheduleCall payer semantics), not the operator.",
+        },
+        null,
+        2,
+      ),
+    );
+  } finally {
+    hedera.close();
+  }
 }
 
 async function main() {
@@ -747,8 +1088,29 @@ async function main() {
       );
       break;
     }
+    case "hedera-status":
+      await cmdHederaStatus();
+      break;
+    case "hedera-audit": {
+      if (!rest[0] || rest[1] === undefined) throw new Error("usage: hedera-audit <planId> <index> [--wrap <hash>] [--schedule <id>] [--code <CODE>]");
+      const flag = (name: string) => {
+        const i = rest.indexOf(name);
+        return i >= 0 ? rest[i + 1] : undefined;
+      };
+      await cmdHederaAudit(rest[0], Number(rest[1]), { wrap: flag("--wrap"), schedule: flag("--schedule"), code: flag("--code") });
+      break;
+    }
+    case "hedera-schedule": {
+      if (!rest[0]) throw new Error("usage: hedera-schedule <planId> [--in-seconds N] [--wait]");
+      const inIdx = rest.indexOf("--in-seconds");
+      await cmdHederaSchedule(rest[0], {
+        inSeconds: inIdx >= 0 ? Number(rest[inIdx + 1]) : undefined,
+        wait: rest.includes("--wait"),
+      });
+      break;
+    }
     default:
-      console.log("usage: setpay-agent <parse|ens-resolve|ens-register|plans|quote|demo|run-once|plan-create|watch> [args]");
+      console.log("usage: setpay-agent <parse|ens-resolve|ens-register|plans|quote|demo|run-once|plan-create|watch|hedera-status|hedera-audit|hedera-schedule> [args]");
       process.exitCode = 2;
   }
 }

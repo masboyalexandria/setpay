@@ -44,6 +44,7 @@ import {
   type SettlementStore,
 } from "./settle.js";
 import type { LocalPlan, PlanRegistry } from "./plans.js";
+import type { HederaAuditHook, HederaRecord } from "./hedera.js";
 
 export interface WatchDeps {
   registry: PlanRegistry;
@@ -62,8 +63,17 @@ export interface WatchDeps {
   transferUsdc: ExecuteDueArgs["transferUsdc"];
   getReceipt?: ExecuteDueArgs["getReceipt"];
   getPayeeUsdcBalance?: ExecuteDueArgs["getPayeeUsdcBalance"];
-  /** Funding hook run before each settlement (e.g. wrap ETH -> WETH). */
-  ensureFunding?: (plan: LocalPlan) => Promise<void>;
+  /**
+   * Funding hook run before each settlement (e.g. wrap ETH -> WETH).
+   * May return the funding WRAP tx hash, carried into the settlement
+   * record + Hedera audit message.
+   */
+  ensureFunding?: (plan: LocalPlan) => Promise<void | { wrapTxHash?: string }>;
+  /**
+   * Hedera decision-audit hook (HCS publish per decision, failure-
+   * isolated). Absent = Hedera leg disabled; settlement is unaffected.
+   */
+  hederaAudit?: HederaAuditHook;
   /** Executor override for tests; default executeDueInstalment. */
   execute?: typeof executeDueInstalment;
   /** Optional read-only observation each poll (e.g. Lasna scheduler tick). */
@@ -93,6 +103,8 @@ export interface WatchSettled {
   resolvedPayee: string;
   resolvedVia?: string;
   idempotentReplay: boolean;
+  /** Hedera audit evidence for this decision (HCS seq/tx, receipt status, errors). */
+  hedera?: HederaRecord;
 }
 
 export interface WatchRefused {
@@ -246,7 +258,11 @@ export async function pollOnce(deps: WatchDeps, state: WatchState = createWatchS
     });
 
     try {
-      if (deps.ensureFunding) await deps.ensureFunding(fresh);
+      let wrapTxHash: string | undefined;
+      if (deps.ensureFunding) {
+        const funding = await deps.ensureFunding(fresh);
+        wrapTxHash = funding?.wrapTxHash;
+      }
       const settled: ExecuteDueResult = await execute({
         plan: executorPlanFromLocal(fresh),
         guardrails,
@@ -265,6 +281,9 @@ export async function pollOnce(deps: WatchDeps, state: WatchState = createWatchS
         getPayeeUsdcBalance: deps.getPayeeUsdcBalance,
         store: deps.store,
         registry: deps.registry,
+        wrapTxHash,
+        hederaScheduleId: fresh.hedera?.scheduleId,
+        hederaAudit: deps.hederaAudit,
         refreshState: async () => {
           const reloaded = deps.registry.getPlan(fresh.planId);
           if (!reloaded) return null;
@@ -290,6 +309,7 @@ export async function pollOnce(deps: WatchDeps, state: WatchState = createWatchS
         resolvedPayee: settled.resolvedPayee,
         resolvedVia: settled.resolvedVia,
         idempotentReplay: settled.idempotentReplay ?? false,
+        hedera: settled.record.hedera,
       });
       log({
         event: "watch-settled",
@@ -304,6 +324,14 @@ export async function pollOnce(deps: WatchDeps, state: WatchState = createWatchS
         resolvedPayee: settled.resolvedPayee,
         resolvedVia: settled.resolvedVia,
         idempotentReplay: settled.idempotentReplay ?? false,
+        ...(settled.record.hedera
+          ? {
+              hederaHcsSequence: settled.record.hedera.hcsSequence,
+              hederaHcsTx: settled.record.hedera.hcsTx,
+              hederaReceiptStatus: settled.record.hedera.receiptStatus,
+              hederaErrors: settled.record.hedera.errors,
+            }
+          : {}),
       });
     } catch (err) {
       if (err instanceof GuardrailRejection) {

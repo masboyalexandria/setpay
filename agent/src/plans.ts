@@ -15,6 +15,7 @@ import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 
 import type { ParsedIntent } from "./parser.js";
+import { mergeHederaRecord, type HederaRecord } from "./hedera.js";
 
 export const LASNA_CHAIN_ID = 5318007;
 export const LASNA_RPC = "https://lasna-rpc.rnk.dev/";
@@ -293,6 +294,12 @@ export interface LocalPlan {
   tokenIn: string;
   amountInPerInstalment: bigint;
   instalments: InstalmentRecord[];
+  /**
+   * Hedera leg evidence for this plan (HSS trigger schedule ref +
+   * errors). Absent when the Hedera leg is disabled; scheduling
+   * failures are recorded here and never block plan creation.
+   */
+  hedera?: HederaRecord;
 }
 
 export type PlanRegistryCode =
@@ -675,6 +682,18 @@ export class PlanRegistry {
     const next = plan.instalments.find((i) => i.status === "scheduled");
     plan.nextDueAt = next ? next.dueAt : null;
     if (plan.paymentsDone >= plan.payments) plan.status = "completed";
+    this.persist();
+    return deserializePlan(serializePlan(plan));
+  }
+
+  /**
+   * Record Hedera leg evidence on a plan (HSS trigger schedule ref,
+   * errors). Merges into any existing record — a later re-schedule
+   * replaces the schedule ref while keeping the error history.
+   */
+  recordHederaSchedule(planId: string, hedera: HederaRecord): LocalPlan {
+    const plan = this.mustGet(planId);
+    plan.hedera = mergeHederaRecord(plan.hedera, hedera);
     this.persist();
     return deserializePlan(serializePlan(plan));
   }
