@@ -65,7 +65,7 @@ plan discovery, CLI and tests.
 ```bash
 cd agent
 npm install
-npm test                       # 76 unit tests (parser, guardrails, routing, plans, executor)
+npm test                       # 86 unit tests (parser, guardrails, routing, plans, executor, watcher)
 npm run build
 node dist/cli.js parse "bayar andi.eth 50 USDC tiap Jumat 4 kali"
 node dist/cli.js ens-resolve setpaydemo.eth

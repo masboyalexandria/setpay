@@ -18,13 +18,14 @@ testnet yang aneh cukup dijelaskan satu kali, tanpa minta maaf.
 4. ENSv2 registration: https://sepolia.etherscan.io/tx/0xccaa7329c3bd260270715dcf7a40a83de9b30e38bad38ab1423b4b6c20a8fce1
 5. Repo README "Audit in one click" table.
 
-**Update on 7 Dec after submission (two lines only):**
-- Watcher status: [if the watch→executor wiring landed: "the watcher now
-  triggers settlement automatically" / if not: keep the honest line in
-  Q&A #9].
-- Hedera: [only if the spike produced on-chain proof: add one sentence in
-  [2:40–3:00] naming the HSS schedule + HCS audit message + HTS action
-  with their hashes / if not: say nothing about Hedera].
+**Updated 5 Dec (wiring landed):**
+- Watcher status: the watcher now triggers settlement automatically —
+  proven live 5 Dec (plan 2 instalment 0 settled autonomously through
+  the executor; payee 15 → 20 USDC, no double-pay on the next poll).
+- Hedera: spike produced on-chain proof — in [2:40–3:00] name the HSS
+  schedule `0.0.11730884` (executed at the exact scheduled second) and
+  the HCS audit message (topic `0.0.11730908`, sequence 1); add the HTS
+  receipt token only once the faucet top-up lands and leg3b has run.
 
 ---
 
@@ -123,7 +124,7 @@ team — testnet liquidity guidance is a real gap.
 Old: SetPay V2 — the Lasna vault, the Reactive scheduler, the Sepolia
 payout contract — live since 17 November, contracts unchanged. New in
 this event: everything in `agent/` — parser, ENSv2 pay-by-name, plan
-registry, watcher, guardrailed executor, Uniswap API settlement, 76 unit
+registry, watcher, guardrailed executor, Uniswap API settlement, 86 unit
 tests. The README separates them in a table.
 
 **4. How does the Permit2 ceiling work?**
@@ -162,12 +163,16 @@ explicitly rather than attempting an order that cannot fill. The `/order`
 path is the documented mainnet route behind the same guardrails.
 
 **9. Does the watcher settle automatically yet?**
-*[Update 7 Dec.]* Honest answer at build time: the watcher detects due
-plans and deduplicates them; settlement executes through the same
-executor via `run-once`/`demo` — that is how the three live instalments
-settled. Wiring the watch loop to trigger the executor automatically for
-agent-owned plans is the final integration step. The executor itself —
-guardrails, assertions, reconciliation — is complete and tested.
+Yes — since 5 Dec the watch loop settles due instalments autonomously
+through the executor, proven live on Sepolia (plan 2, instalment 0:
+WRAP → CLASSIC swap → 5 USDC paid, payee 15 → 20 USDC, result hash
+recorded, no double-pay on the next poll). Deduplication is per
+planId:index with persisted settlement records, so restarts cannot
+double-pay; the kill switch pauses settlement without stopping the
+watcher. Honest limits: settlement follows the local registry's
+wall-clock schedule (the Lasna tick is observed, not gating), and the
+watcher is proven in CLI iterations mode rather than as a supervised
+daemon.
 
 **10. What if the ENS name is transferred or re-pointed after approval?**
 Resolution is re-checked at settlement time against the approved payee.

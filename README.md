@@ -41,12 +41,18 @@ paid are exact.
 | Instalment swap #2 | [`0x97972bcc…f480`](https://sepolia.etherscan.io/tx/0x97972bcc1ad74cf807add9b1f9b88cb120422664341c87d35246d3a5fe80f480) |
 | Instalment swap #3 | [`0xd127b640…b90`](https://sepolia.etherscan.io/tx/0xd127b64096008682170a4d32438f0e286db2227894a88794f2967841c2d4cb90) |
 | Instalment #3 payment (payee 10 → 15 USDC) | [`0x2bf95538…e5`](https://sepolia.etherscan.io/tx/0x2bf955381f7a825c4f27051a85760382d223f2b2ec654592dac283f9e70303e5) |
+| Watch instalment swap (autonomous, 5 Dec) | [`0xb6ce24db…191`](https://sepolia.etherscan.io/tx/0xb6ce24dba91add8d2be3e44987eeb896221c46322f3b60a4fb81550c6deb2191) |
+| Watch instalment payment (payee 15 → 20 USDC) | [`0x76870cf5…a8a`](https://sepolia.etherscan.io/tx/0x76870cf593ea1e2f2ebd474efee15fc30e0f7354e7739105912f0791aea4578a) |
 | ENSv2 registration of `setpaydemo.eth` | [`0xccaa7329…ce1`](https://sepolia.etherscan.io/tx/0xccaa7329c3bd260270715dcf7a40a83de9b30e38bad38ab1423b4b6c20a8fce1) |
 | Plan #2 created by the agent (Lasna) | [`0xc1c49303…f2`](https://lasna.reactscan.net/tx/0xc1c4930334de2da27bf17b424439ae08571351c2ef15c82bec744bc129182cf2) |
 
 Three full instalments settled end-to-end in the demo runs: the payee
 (`setpaydemo.eth` → `0x278808062B12017Ed6418AD1D608Ff842031120b`) went
-0 → 5 → 10 → 15 USDC. Full hashes and the build evidence trail are in
+0 → 5 → 10 → 15 USDC. A fourth instalment was then settled autonomously
+by the `watch` loop through the executor (5 Dec; ENS re-resolved at
+settlement time, quote assertions and pay simulation passed before
+broadcast, result hash recorded), taking the payee 15 → 20 USDC with no
+double-pay on the following poll. Full hashes and the build evidence trail are in
 [`docs/BUILD-LOG.md`](docs/BUILD-LOG.md); Uniswap API feedback is in
 [`FEEDBACK.md`](FEEDBACK.md).
 
@@ -56,7 +62,7 @@ Three full instalments settled end-to-end in the demo runs: the payee
 | --- | --- | --- |
 | Where | `src/`, `script/`, `test/` | `agent/` (TypeScript/Node) |
 | What | On-chain substrate: `SetPayVault` plan registry + escrow on Lasna, `SetPaySchedulerV2` Reactive Cron100 callbacks, `SetPayPayout` Sepolia float | Intent parser (EN/ID), ENSv2 pay-by-name, plan discovery + persistent plan registry, due watcher, guardrailed settlement executor, Uniswap API settlement, CLI |
-| Proof | Demo plan #1 ran to completion unattended (below) | Tx table above; 76/76 agent unit tests, 22/22 contract tests |
+| Proof | Demo plan #1 ran to completion unattended (below) | Tx table above; 86/86 agent unit tests, 22/22 contract tests |
 | Changed? | Contracts unchanged by the event work | All of `agent/` is event work |
 
 ### Architecture
@@ -80,8 +86,9 @@ Three full instalments settled end-to-end in the demo runs: the payee
                   schedule, idempotent settlement records)
         │
         ▼
-[4] watcher       polls scheduler tick + due plans (~30 s), deduplicates
-                  per (planId, tick)
+[4] watch.ts      polls registry.dueInstalments() (~30 s), settles due
+                  agent-payer plans through the executor; foreign-payer
+                  plans are skipped and logged, never touched
         │
         ▼
 [5] settle.ts     guardrailed executor: caps + allowlists + quote
@@ -95,13 +102,18 @@ Three full instalments settled end-to-end in the demo runs: the payee
                   broadcast (calldata byte-for-byte) → USDC to payee
 ```
 
-Current state, stated plainly: settlement execution runs through the
-executor above via the `demo` / `run-once` commands (that is how the three
-live instalments were settled). The `watch` loop currently detects and logs
-due plans with deduplication; wiring it to trigger the executor
-automatically for agent-owned plans is the final integration step in
-progress. Legacy plan #1 (different payer, native denomination) is never
-touched by the agent.
+Current state, stated plainly: the `watch` loop settles due instalments
+autonomously through the executor — proven live on Sepolia on 5 Dec
+(plan 2, instalment 0: WRAP → CLASSIC swap → 5 USDC paid, payee 15 → 20
+USDC; tx hashes in the audit table above). Settlement is deduplicated per
+`planId:index`, persisted across restarts, and paused by the kill switch
+without stopping the watcher. Honest limits: the watcher settles on the
+local registry's wall-clock schedule (the Lasna vault tick is observed
+read-only, not gating, and Sepolia settlement is not yet written back to
+the vault); failed instalments retry each poll without backoff; the
+watcher is proven in CLI iterations mode, not yet as a supervised daemon.
+Legacy plan #1 (different payer, native denomination) is never touched by
+the agent.
 
 ### Guardrails — the headline feature
 
@@ -201,6 +213,41 @@ path reverts for them; the working flow is implemented in
 settlement time: if a name resolves differently from the approved payee,
 payment is refused.
 
+### Hedera leg — scheduled trigger + decision audit trail (Smartest DeFi Agent)
+
+Hedera holds two load-bearing roles in the agent's decision loop, both
+proven on Hedera testnet (evidence: [`docs/HEDERA-SPIKE.md`](docs/HEDERA-SPIKE.md)):
+
+- **HSS Schedule Service (HIP-1215) is the instalment trigger.** The
+  `InstalmentTrigger` contract
+  ([`0x301c3004…D567`](https://hashscan.io/testnet/contract/0.0.11730879))
+  scheduled its own `ping()` via `scheduleCall` on the system contract
+  `0x16b` (schedule
+  [`0.0.11730884`](https://hashscan.io/testnet/schedule/0.0.11730884));
+  Hedera executed it at the exact scheduled second with the contract as
+  payer — no off-chain keeper holds the due-time.
+- **HCS is the public decision audit trail.** Every instalment decision
+  (parsed intent, guardrail result, quote, swap + pay tx hashes) is
+  written as a consensus message — topic
+  [`0.0.11730908`](https://hashscan.io/testnet/topic/0.0.11730908),
+  sequence 1 carries the real demo-run-3 decision record, mirror-verified.
+- **How the agent decides:** the parser proposes a plan; the executor
+  re-resolves the ENS payee, asserts the Uniswap quote (routing,
+  price-impact bound, Permit2 ceiling), re-checks caps/allowlists against
+  fresh state before broadcast and again before payment, simulates the
+  USDC transfer, and only then settles — refusing (and recording the
+  refusal) on any breach. Ambiguous failures are reconciled against
+  receipts/payee balance before any retry, and a retry only re-runs the
+  payment leg, never the swap.
+- **HTS receipt token (in progress, stated plainly):** the payee account
+  `0.0.11730938` is created; the token-create leg needs ~21 testnet HBAR
+  and waits on a faucet top-up (operator balance 2.63 HBAR at spike end).
+  The finishing script is written and balance-guarded; this section will
+  be updated with the token ID when it lands. Integration of the Hedera
+  module into `agent/` (schedule on plan creation, HCS publish per
+  decision including refusals, receipt transfer per settlement) is the
+  next build step.
+
 ### Run it
 
 Prerequisites: Node.js 20+ (developed on Node 24) and, for the contract
@@ -208,7 +255,7 @@ tests, Foundry. Everything below runs from a fresh clone.
 
 ```bash
 # 1. Tests — no keys, no network (injected clients)
-cd agent && npm install && npm test        # 76 tests
+cd agent && npm install && npm test        # 86 tests
 cd .. && forge test                        # 22 contract tests
 
 # 2. Parse a sentence — no keys needed
@@ -353,7 +400,7 @@ agent/                  SetPay Agent (ETHGlobal event work, TypeScript)
   src/uniswap.ts        Uniswap API client + swap execution
   src/settle.ts         guardrailed settlement executor
   src/cli.ts            parse / ens-resolve / plans / quote / demo / watch
-  test/                 76 unit tests (no network, injected clients)
+  test/                 86 unit tests (no network, injected clients)
   deployments.sepolia.json  verified Sepolia addresses + sources
 docs/                   BUILD-SPEC.md, BUILD-LOG.md, PITCH.md (plan + evidence)
 FEEDBACK.md             Uniswap API feedback (required for the Uniswap prize)
