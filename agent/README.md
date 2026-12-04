@@ -8,6 +8,10 @@ or creates the matching SetPay plan on Lasna, and settles every instalment
 through the Uniswap API on Sepolia — under hard spending guardrails so no
 payment can exceed what the subscriber approved.
 
+Canonical submission documentation (audit table, guardrails, setup, AI
+attribution) is in the [root README](../README.md); this file is the
+module-level summary.
+
 ## What is new vs SetPay V2
 
 SetPay V2 (pre-event) is the on-chain substrate: `SetPayVault` (plan registry
@@ -31,15 +35,25 @@ plan discovery, CLI and tests.
         │
         ▼
 [3] plans.ts      match/create the plan in the Lasna SetPayVault
-                  (deposit -> createPlan at the scheduler's live tick)
+                  (deposit -> createPlan at the scheduler's live tick) +
+                  persistent local registry (lifecycle, ceiling,
+                  schedule, idempotent settlement records)
         │
         ▼
-[4] settle.ts     guardrails: per-instalment cap, per-plan cap, daily
-                  cap, payee allowlist, kill switch — rejections are
-                  structured log events
+[4] watcher       polls scheduler tick + due plans (~30 s), dedup per
+                  (planId, tick) — settlement currently executes via
+                  demo/run-once through the executor below; wiring the
+                  watch loop to trigger it is the final step in progress
         │
         ▼
-[5] uniswap.ts    POST /check_approval -> POST /quote -> Permit2 EIP-712
+[5] settle.ts     guardrailed executor: per-instalment/per-plan-ceiling/
+                  daily caps, payee+router allowlists, quote assertions
+                  (routing, price impact, Permit2 ceiling), re-checks
+                  before broadcast and before payment, reconcile-before-
+                  retry — rejections are structured log events
+        │
+        ▼
+[6] uniswap.ts    POST /check_approval -> POST /quote -> Permit2 EIP-712
                   signature -> POST /swap -> eth_call simulation ->
                   broadcast (calldata byte-for-byte) -> USDC to payee
 ```
@@ -49,7 +63,7 @@ plan discovery, CLI and tests.
 ```bash
 cd agent
 npm install
-npm test                       # unit tests (parser, guardrails, routing, plans)
+npm test                       # 76 unit tests (parser, guardrails, routing, plans, executor)
 npm run build
 node dist/cli.js parse "bayar andi.eth 50 USDC tiap Jumat 4 kali"
 node dist/cli.js ens-resolve setpaydemo.eth
