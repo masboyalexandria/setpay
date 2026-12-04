@@ -104,10 +104,81 @@ Action items (urutan dampak):
 
 *Data mentah: `hedera-spike/results.json`. Kontrak: `hedera-spike/InstalmentTrigger.sol`. Skrip: `leg1-hss.mjs`, `leg1-verify.mjs`, `leg2-hcs.mjs`, `leg3a-account.mjs`, `leg3b-token.mjs`.*
 
-## Addendum 5 Des 2026 ~02:00 WITA — integrasi + faucet + jadwal terintegrasi
+---
 
-- **Faucet diklaim via browser Maya** (portal.hedera.com/faucet, jalur alamat-saja): +10 HBAR, tx `0.0.2@1796406693.699528047` (5 Des 01:51 WITA). Saldo operator 2,61 → 12,61 HBAR. Klaim berikutnya tersedia 6 Des ~01:51 WITA (cooldown 24 jam); jalur akun portal = 100 HBAR/hari (butuh akun Mas).
-- **Modul Hedera terintegrasi ke `agent/`** (commit `e5f12c1`): `hedera.ts` (HSS schedule via InstalmentTrigger, HCS audit per keputusan termasuk penolakan, SPRC env-gated), failure-isolated dari settlement Sepolia; tes agent **109/109**.
-- **HCS seq 2 live via jalur terintegrasi:** audit instalment watcher plan 2 #0, tx `0.0.11716800@1796404564.730113233`, terbaca ulang mirror node.
-- **Jadwal HSS terintegrasi dieksekusi:** schedule `0.0.11732357` (create tx `0x2ad13f65f4c266fdec9648e4782bdf260f83d348e8445d06f92251dbe48dc49c`), eksekusi consensus `1796407036.053146104` = detik terjadwal persis, dueCount 1→2, payer kontrak. Biaya operator 2,5834 HBAR → saldo **10,03 HBAR**.
-- **HTS masih menunggu:** kebutuhan leg3b ≈21,8 HBAR; saldo 10,03 + klaim 6 Des 01:51 (+10) = 20,03 → masih kurang ≈1,8 HBAR. Opsi penutup: klaim akun portal 100 HBAR oleh Mas pada sesi 6 Des (1 langkah tangan), atau verdict berbalik DO NOT SELECT pada checkpoint 6 Des 12:00 WITA bila saldo <22. Bukti HSS+HCS terintegrasi tetap berdiri apa pun keputusan track-nya.
+## Addendum integrasi 5 Des 2026 — modul Hedera masuk runtime agen
+
+Action item 2 + 3 di §6 selesai. Modul `agent/src/hedera.ts` terintegrasi
+(`SETPAY_HEDERA=1`): schedule HSS saat plan dibuat (`plan-create` +
+`hedera-schedule`), audit HCS per keputusan instalment termasuk
+penolakan guardrail (hook executor di `settle.ts`, diteruskan watcher),
+transfer SPRC per settlement sukses (env-gated, lihat bawah). Semua
+kegagalan Hedera terisolasi: dicatat di record settlement/plan
+(`hedera.errors`), tidak pernah memblokir atau membatalkan settlement
+Sepolia. Tes: agent **109/109 hijau** (86 lama + 23 Hedera baru,
+injected-client tanpa network: isi pesan audit completed+refused,
+isolasi kegagalan, jalur HTS not-configured, pembentukan request
+schedule + preflight saldo); forge 22/22.
+
+### Bukti live integrasi
+
+- **HCS seq 2 (jalur kode terintegrasi, `hedera-audit 2 0`):** audit
+  instalment watcher plan 2 #0 — WRAP `0x6daa4546…`, swap `0xb6ce24db…`
+  (CLASSIC, priceImpact 1.92), pay `0x76870cf5…`, result hash
+  `0x37c34392…`, payee 15→20 USDC. Submit tx
+  [`0.0.11716800@1796404564.730113233`](https://hashscan.io/testnet/transaction/0.0.11716800@1796404564.730113233),
+  consensus `1796404569.677113065`, isi terbaca ulang + terverifikasi
+  cocok via mirror node. Biaya 0,0145 HBAR. Topik kini 2 pesan.
+- **HSS schedule terintegrasi: TERBLOKIR SALDO (dicatat apa adanya).**
+  Koreksi biaya terukur dari mirror node (menggantikan atribusi §5):
+  deploy 0,5919 + fund 0,0371 (+2 HBAR nilai) + **schedule-create
+  2,5702 HBAR** (1.460.357 gas; total leg HSS tetap 5,199). Hashio
+  menuntut saldo ≥ gasLimit × gasPrice (~3,06 HBAR pada harga gas 5
+  Des) sebelum kirim. Saldo operator 2,6124 HBAR < minimum preflight
+  3,1 HBAR → `hedera-schedule` mencatat blokirnya di record plan 2
+  tanpa mengirim tx yang pasti gagal. Jalur kodenya sendiri terbukti
+  oleh spike (schedule 0.0.11730884 dieksekusi tepat waktu) + unit
+  test; yang kurang hanya ~0,5–1 HBAR saldo.
+- **HTS:** tetap belum (token create ≈21 HBAR). Kode transfer SPRC
+  sudah masuk modul (`transferReceiptToken`, env-gated OFF:
+  `HEDERA_RECEIPT_TOKEN_ID` belum diset → hasil typed
+  `not-configured`, tanpa panggilan network). Tidak diklaim selesai.
+
+### Membuka blokir (satu top-up membuka HSS + HTS)
+
+Klaim faucet Mas (portal.hedera.com/faucet → alamat agen → RECEIVE):
++10 HBAR saja cukup untuk schedule terintegrasi (saldo ±12,6); untuk
+HTS penuh perlu total ≥22 HBAR (klaim 5 Des + 6 Des pagi bila
+10/klaim). Sesudah top-up:
+
+```bash
+cd agent
+node dist/cli.js hedera-schedule 2 --in-seconds 120 --wait   # bukti HSS terintegrasi
+node ~/workspace/ethglobal-agentic-markets/hedera-spike/leg3b-token.mjs  # token SPRC
+# lalu set HEDERA_RECEIPT_TOKEN_ID=<tokenId> untuk transfer per settlement
+```
+
+**Checkpoint tetap: saldo <22 HBAR pada 6 Des 12:00 WITA → verdict
+berbalik DO NOT SELECT** (submit Uniswap+ENS saja). Dengan top-up:
+schedule terintegrasi + SPRC lengkap, lalu jalankan ulang validator
+(action item 5) sebelum submit.
+
+### Biaya terukur per operasi (testnet, mirror node)
+
+| Operasi | Biaya |
+|---|---|
+| Deploy InstalmentTrigger | 0,5919 HBAR |
+| Schedule-create (scheduleCall) | 2,5702 HBAR (operator) |
+| Eksekusi terjadwal ping() | ≈0,12 HBAR (saldo kontrak; sisa kontrak 1,8815) |
+| Topic create HCS | 0,6223 HBAR (sekali) |
+| Pesan audit HCS | 0,0123–0,0145 HBAR |
+| Token create SPRC | ≈20,7 HBAR (menunggu top-up) |
+| Total terpakai integrasi run ini | 0,0145 HBAR (saldo operator akhir 2,6124) |
+
+## Addendum 5 Des 2026 ~02:00 WITA — faucet + jadwal terintegrasi dieksekusi
+
+Blokir saldo di addendum sebelumnya TERBUKA dan jadwal terintegrasi sudah dieksekusi:
+
+- **Faucet diklaim via browser** (portal.hedera.com/faucet, jalur alamat-saja): +10 HBAR, tx `0.0.2@1796406693.699528047` (5 Des 01:51 WITA). Saldo operator 2,61 → 12,61 HBAR. Klaim berikutnya 6 Des ~01:51 WITA; jalur akun portal = 100 HBAR/hari.
+- **Jadwal HSS terintegrasi:** schedule [`0.0.11732357`](https://hashscan.io/testnet/schedule/0.0.11732357), create tx `0x2ad13f65f4c266fdec9648e4782bdf260f83d348e8445d06f92251dbe48dc49c` (2,5834 HBAR operator), eksekusi consensus `1796407036.053146104` = detik terjadwal persis, dueCount 1→2, payer kontrak pemicu. Terverifikasi mirror node.
+- **HTS masih menunggu:** kebutuhan leg3b ≈21,8 HBAR; saldo kini 10,03 HBAR. Klaim 6 Des 01:51 (+10) → 20,03, masih kurang ≈1,8. Penutup: klaim akun portal 100 HBAR (langkah tangan Mas, sesi 6 Des) atau verdict berbalik DO NOT SELECT pada checkpoint 6 Des 12:00 WITA. Bukti HSS+HCS terintegrasi berdiri apa pun keputusan track-nya.
