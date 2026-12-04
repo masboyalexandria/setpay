@@ -58,7 +58,12 @@ paid are exact.
 | Instalment #3 payment (payee 10 → 15 USDC) | [`0x2bf95538…e5`](https://sepolia.etherscan.io/tx/0x2bf955381f7a825c4f27051a85760382d223f2b2ec654592dac283f9e70303e5) |
 | Watch instalment swap (autonomous, 5 Dec) | [`0xb6ce24db…191`](https://sepolia.etherscan.io/tx/0xb6ce24dba91add8d2be3e44987eeb896221c46322f3b60a4fb81550c6deb2191) |
 | Watch instalment payment (payee 15 → 20 USDC) | [`0x76870cf5…a8a`](https://sepolia.etherscan.io/tx/0x76870cf593ea1e2f2ebd474efee15fc30e0f7354e7739105912f0791aea4578a) |
+| Hedera-triggered instalment (plan 3, payee 20 → 26 USDC) | swap [`0x2da09041…f3`](https://sepolia.etherscan.io/tx/0x2da09041a6133ea6f6730bbca8f9aa2446c79c21e9ce99d4fb71355ab9b1b4f3), pay [`0x21d8f5ff…cd`](https://sepolia.etherscan.io/tx/0x21d8f5ff9ef69af79b30caacf0a171ae1d1fd949b288cc85941001f1a94e9cd) — HSS schedule [`0.0.11732492`](https://hashscan.io/testnet/schedule/0.0.11732492), HCS seq 3, SPRC receipt 600 units (see Hedera proof table) |
 | ENSv2 registration of `setpaydemo.eth` | [`0xccaa7329…ce1`](https://sepolia.etherscan.io/tx/0xccaa7329c3bd260270715dcf7a40a83de9b30e38bad38ab1423b4b6c20a8fce1) |
+| ENS agent namespace: UserRegistry + `agent.setpaydemo.eth` + records (5 Dec) | deploy [`0xe26f9d07…b4a`](https://sepolia.etherscan.io/tx/0xe26f9d07770323cfadd59110dff447ce1b6128c9b263d92cd114d0532ad83b4a), register [`0x0e66a582…3df`](https://sepolia.etherscan.io/tx/0x0e66a582712bbc769fb3977c2ddaf47a2b3bab19def583ac63e2fe114f8d03df), records [`0x2c83c080…ca8`](https://sepolia.etherscan.io/tx/0x2c83c08092fff63349dad40be242949ccf611374717e68b898d1da2217af4ca8) — see ENS audit section |
+| ERC-8004 agent registration #11632 + ENSIP-25 loop | register [`0x19236b77…9ef`](https://sepolia.etherscan.io/tx/0x19236b774e86951e3221eec8a639bdea155aec8ae11ed2f603bf3318c088a9ef), ENSIP-25 record [`0x48cb7643…523`](https://sepolia.etherscan.io/tx/0x48cb76438051fdaecb07197cd6161f05e56a3b5db26f9502739b2a961be04523) |
+| EAC narrow grant: hot key writes `setpay:status` only | grant [`0x9b48b4d0…3bd`](https://sepolia.etherscan.io/tx/0x9b48b4d0ebb029b987a20c82d8f3065ecd82f2013c9bbd6f3cdad380699f03bd), in-scope write [`0xf3aefe0a…688`](https://sepolia.etherscan.io/tx/0xf3aefe0aeb45d2ba8e2e2154a94dc3815d9d11e15dd9cd1231459c3236f15688); `setAddr` + other-key writes refused (`EACUnauthorizedAccountRoles`) |
+| ENSIP-28 owned-account listing + Consent proof | [`0xf978cfda…5c9`](https://sepolia.etherscan.io/tx/0xf978cfda51b7808ff5c4be8288b50273e790b26e16c5bff522baa1f961a085c9) (proof ecrecovers to the agent wallet) |
 | Plan #2 created by the agent (Lasna) | [`0xc1c49303…f2`](https://lasna.reactscan.net/tx/0xc1c4930334de2da27bf17b424439ae08571351c2ef15c82bec744bc129182cf2) |
 
 Three full instalments settled end-to-end in the demo runs: the payee
@@ -77,7 +82,7 @@ double-pay on the following poll. Full hashes and the build evidence trail are i
 | --- | --- | --- |
 | Where | `src/`, `script/`, `test/` | `agent/` (TypeScript/Node) |
 | What | On-chain substrate: `SetPayVault` plan registry + escrow on Lasna, `SetPaySchedulerV2` Reactive Cron100 callbacks, `SetPayPayout` Sepolia float | Intent parser (EN/ID), ENSv2 pay-by-name, plan discovery + persistent plan registry, due watcher, guardrailed settlement executor, Uniswap API settlement, CLI |
-| Proof | Demo plan #1 ran to completion unattended (below) | Tx table above; 109/109 agent unit tests, 22/22 contract tests |
+| Proof | Demo plan #1 ran to completion unattended (below) | Tx table above; 121/121 agent unit tests, 30/30 contract tests |
 | Changed? | Contracts unchanged by the event work | All of `agent/` is event work |
 
 ### Architecture
@@ -220,40 +225,124 @@ the funds of plans it serves — never the subscriber's keys.
   `permitData` `primaryType` gap and the WRAP-targets-WETH behaviour — is
   in [`FEEDBACK.md`](FEEDBACK.md).
 
-### ENSv2 pay-by-name evidence
+### ENSv2 pay-by-name + agent identity — where to audit
 
-`setpaydemo.eth` is registered on ENSv2 Sepolia (commit–reveal with
-MockUSDC; register tx
+ENS does real work in SetPay Agent: subscribers pay **by name**, the
+agent re-resolves the name at settlement time and refuses to pay if the
+resolution changed, and the agent itself lives in an ENSv2 namespace
+with standards-based identity records. Every claim below is checked by
+[`agent/ens-verify-live.mjs`](agent/ens-verify-live.mjs) — run it and
+all 19 checks pass against live Sepolia state (5 Dec 2026).
+
+**Pay-by-name (the payment path).** `setpaydemo.eth` is registered on
+ENSv2 Sepolia (commit–reveal with MockUSDC; register tx
 [`0xccaa7329…ce1`](https://sepolia.etherscan.io/tx/0xccaa7329c3bd260270715dcf7a40a83de9b30e38bad38ab1423b4b6c20a8fce1))
-and resolves through UniversalResolverV2
-(`0x24e1d8e068620b647ca097f961a61055f4f42d72`) to the demo payee
-`0x278808062B12017Ed6418AD1D608Ff842031120b`. New ENSv2 names need a
-per-account Permissioned Resolver (ours:
-`0xf74eb8dC32c22377b0FC0DF1cf370172Cf828E32`) — the legacy PublicResolver
-path reverts for them; the working flow is implemented in
-[`agent/src/ens.ts`](agent/src/ens.ts) and documented in
-[`docs/BUILD-LOG.md`](docs/BUILD-LOG.md). Resolution is re-checked at
-settlement time: if a name resolves differently from the approved payee,
-payment is refused.
+and resolves to the demo payee
+`0x278808062B12017Ed6418AD1D608Ff842031120b`. Resolution goes through
+the canonical Universal Resolver proxy
+(`0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe`) with UniversalResolverV2
+(`0x24e1d8e068620b647ca097f961a61055f4f42d72`) as explicit fallback;
+the resolver the UR actually used is recorded in settlement evidence
+(ENSv2 vs legacy-mirror labelled honestly). The parser accepts
+subnames and DNS names with ENSIP-15 normalization; unresolvable or
+changed resolutions are explicit refusals, never silent fallbacks.
+New ENSv2 names need a per-account Permissioned Resolver (ours:
+`0xf74eb8dC32c22377b0FC0DF1cf370172Cf828E32`) — the legacy
+PublicResolver path reverts for them.
+
+**Agent namespace (ENSv2 subregistry).** A UserRegistry proxy
+(`0x30D894a3d79D2cf8BF1DFA6f7E07102D85453DE9`, deploy
+[`0xe26f9d07…b4a`](https://sepolia.etherscan.io/tx/0xe26f9d07770323cfadd59110dff447ce1b6128c9b263d92cd114d0532ad83b4a))
+is linked under `setpaydemo.eth` (`setSubregistry`
+[`0x5c8309b1…33a`](https://sepolia.etherscan.io/tx/0x5c8309b176d285c0e7f39befeb4084b2cf535f70a5b8f9dbeecb2a5da6a833a6),
+`setParent`
+[`0xd7261eb0…245`](https://sepolia.etherscan.io/tx/0xd7261eb0472072a14b4e2e7be61c89f22fee0878c97ab5a7017cb45c0399a245)),
+and `agent.setpaydemo.eth` is registered in it
+([`0x0e66a582…3df`](https://sepolia.etherscan.io/tx/0x0e66a582712bbc769fb3977c2ddaf47a2b3bab19def583ac63e2fe114f8d03df)),
+resolving to the agent wallet
+`0xDa73D520b61D41629ae133F4cf0C1d563eD85123`. Records written in one
+multicall
+([`0x2c83c080…ca8`](https://sepolia.etherscan.io/tx/0x2c83c08092fff63349dad40be242949ccf611374717e68b898d1da2217af4ca8)),
+each read back through the UR:
+
+| Record | Standard | Value (live) |
+| --- | --- | --- |
+| `agent.setpaydemo.eth` addr | ENSIP-1/9 | agent wallet `0xDa73…5123` |
+| text `alias` / `description` | ENSIP-12/18 | "SetPay Agent" + one-line description |
+| text `agent-context` | ENSIP-26 | JSON: task, chains, tokens, CLI interface, guardrails, settlement rails |
+| text `agent-endpoint[web]` | ENSIP-26 | this repo (no fake `agent-endpoint[mcp]` — the agent is a CLI) |
+| text `setpay:status` | — (EAC-scoped, below) | written by the hot key, not the owner |
+| data `payment-preference` on `setpaydemo.eth` | ENSIP-31 (ERC-7930) | USDC Sepolia, then native ETH Sepolia — read at plan confirmation; off-list tokens warn explicitly |
+| text `agent-registration[…][11632]` | ENSIP-25 | `1` (loop below) |
+| data `accounts[11155111]` + proof | ENSIP-28 | agent wallet listed; Consent proof ecrecovers to it (expires 2027-06-04) |
+
+**ERC-8004 + ENSIP-25 loop (VERIFIED).** The agent is registered in
+the Sepolia IdentityRegistry
+(`0x8004a818bfb912233c491871b3d84c89a494bd9e`) as **agent #11632**
+(register
+[`0x19236b77…9ef`](https://sepolia.etherscan.io/tx/0x19236b774e86951e3221eec8a639bdea155aec8ae11ed2f603bf3318c088a9ef),
+`setAgentURI`
+[`0xf2ee89e5…8fc`](https://sepolia.etherscan.io/tx/0xf2ee89e578b5caa2baab7c0bf9a5c84f3f33fd1819b0f1537e7e82a73dba98fc)).
+The registration file's ENS service names `agent.setpaydemo.eth`, its
+`registrations[]` points back at the registry + agentId, and the
+ENSIP-25 text record on the name is `1`
+([`0x48cb7643…523`](https://sepolia.etherscan.io/tx/0x48cb76438051fdaecb07197cd6161f05e56a3b5db26f9502739b2a961be04523))
+— both directions verify, so the identity claim is mutual, not
+self-asserted.
+
+**EAC narrow grant (allowed vs refused, both live).** A second
+operational hot key (`0xcf39848A07Af38f460Bfd53842C89B07575f7861`)
+holds `ROLE_SET_TEXT` scoped by `authorizeTextRoles` to exactly one
+(name, key) pair: `setpay:status` on `agent.setpaydemo.eth` (grant
+[`0x9b48b4d0…3bd`](https://sepolia.etherscan.io/tx/0x9b48b4d0ebb029b987a20c82d8f3065ecd82f2013c9bbd6f3cdad380699f03bd)).
+Its in-scope write is a real transaction
+([`0xf3aefe0a…688`](https://sepolia.etherscan.io/tx/0xf3aefe0aeb45d2ba8e2e2154a94dc3815d9d11e15dd9cd1231459c3236f15688));
+its `setAddr` and `setText("description")` attempts revert with
+`EACUnauthorizedAccountRoles` (simulated in
+[`agent/ens-eac.mjs`](agent/ens-eac.mjs), re-checked by
+`ens-verify-live.mjs`). The hot key holds no addr/admin role — EAC
+scopes record writes; spending guardrails remain the settlement
+module's job.
+
+**ENSIP-28 owned account.** `accounts[11155111]` on
+`agent.setpaydemo.eth` lists the agent wallet, with an EIP-712
+`Consent` proof (domain "ENS Name Owned Accounts", Sepolia separator
+`0x0e8de794…9cd6`) signed by the listed account itself; verification
+reconstructs the struct and ecrecovers to the agent wallet
+(multicall
+[`0xf978cfda…5c9`](https://sepolia.etherscan.io/tx/0xf978cfda51b7808ff5c4be8288b50273e790b26e16c5bff522baa1f961a085c9)).
+Per ENSIP-28 this is an ownership association, **not** a payment
+address — payments keep using the name's addr records.
+
+Reproduce: `node agent/ens-verify-live.mjs` (read-only, 19 checks).
+Write paths: [`agent/ens-live.mjs`](agent/ens-live.mjs) (namespace +
+records), [`agent/ens-8004.mjs`](agent/ens-8004.mjs),
+[`agent/ens-eac.mjs`](agent/ens-eac.mjs),
+[`agent/ens-28.mjs`](agent/ens-28.mjs) — all simulate-before-broadcast.
+Primary-name (reverse) registration is future work; nothing above
+depends on it.
 
 ### Hedera leg — scheduled trigger + decision audit trail (Smartest DeFi Agent)
 
 Hedera is integrated into the agent runtime (`agent/src/hedera.ts`,
-enabled with `SETPAY_HEDERA=1`) in two load-bearing roles, plus a third
-that is code-ready and gated on testnet funding. Evidence trail:
+enabled with `SETPAY_HEDERA=1`) in three load-bearing roles, all proven
+live on Hedera testnet. Evidence trail:
 [`docs/HEDERA-SPIKE.md`](docs/HEDERA-SPIKE.md).
 
 - **HSS Schedule Service (HIP-1215) is the instalment trigger.** On plan
   creation the agent schedules the instalment-0 trigger through the
   `InstalmentTrigger` contract
-  ([`0x301c3004…D567`](https://hashscan.io/testnet/contract/0.0.11730879)),
-  which calls `scheduleCall` on the HSS system contract `0x16b`; Hedera
-  executes the scheduled `ping()` at the due second with the contract as
-  payer — the due-time is held on-chain, no off-chain keeper remembers
-  it. The agent watches the due event and runs its guardrailed Sepolia
-  settlement. Proven in the spike: schedule
-  [`0.0.11730884`](https://hashscan.io/testnet/schedule/0.0.11730884)
-  executed at the exact scheduled second (`dueCount` 0 → 1).
+  ([`0xaBA7e25C…2a22`](https://hashscan.io/testnet/contract/0.0.11732472),
+  V2: owner-only scheduling + owner withdraw of the execution float via
+  the HTS precompile — plain value CALLs revert on Hedera, verified
+  live), which calls `scheduleCall` on the HSS system contract `0x16b`;
+  Hedera executes the scheduled `ping()` at the due second with the
+  contract as payer — the due-time is held on-chain, no off-chain keeper
+  remembers it. The agent watches the due event and runs its guardrailed
+  Sepolia settlement. Proven end to end on plan 3: schedule
+  [`0.0.11732492`](https://hashscan.io/testnet/schedule/0.0.11732492)
+  executed at the exact scheduled second, then the watcher settled the
+  instalment on Sepolia.
 - **HCS is the public decision audit trail.** Every instalment decision
   the executor reaches — completed **or guardrail-refused** — is
   published as one consensus message on topic
@@ -275,15 +364,15 @@ that is code-ready and gated on testnet funding. Evidence trail:
   refusal to HCS) on any breach. Ambiguous failures are reconciled
   against receipts/payee balance before any retry, and a retry only
   re-runs the payment leg, never the swap.
-- **HTS receipt token (code-ready, not yet live — stated plainly):** the
-  SPRC receipt transfer (one per completed settlement) is implemented
-  and env-gated OFF (`HEDERA_RECEIPT_TOKEN_ID` unset → typed
-  `not-configured` result, no network call). The payee account
-  `0.0.11730938` exists; token creation needs ~21 testnet HBAR (fee
-  $1.00 at the testnet rate) and waits on a faucet top-up. Checkpoint:
-  6 Dec 12:00 WITA — if the balance is still below ~22 HBAR, Hedera is
-  not selected as a partner prize and the submission stands on
-  Uniswap + ENS. This section will carry the token ID when it lands.
+- **HTS receipt token (SPRC, live):** token
+  [`0.0.11732424`](https://hashscan.io/testnet/token/0.0.11732424)
+  ("SetPay Instalment Receipt", 2 decimals, treasury = operator).
+  Every completed settlement transfers receipt units to the payee's
+  Hedera account `0.0.11730938` (5 USDC → 500 units = 5.00 SPRC),
+  alongside the Sepolia payment. The transfer stays env-gated
+  (`HEDERA_RECEIPT_TOKEN_ID=""` disables it with a typed
+  `not-configured` result and no network call). Proven on plan 3:
+  600 units for the 6 USDC instalment, payee balance 2,500 → 3,100.
 
 #### Hedera live proof (testnet, mirror-verified)
 
@@ -294,12 +383,15 @@ that is code-ready and gated on testnet funding. Evidence trail:
 | HCS audit seq 1 (spike) | demo-run-3 decision record, tx [`0.0.11716800@1796399794.541371948`](https://hashscan.io/testnet/transaction/0.0.11716800@1796399794.541371948) |
 | HCS audit seq 2 (integrated code path, 5 Dec) | watcher instalment (plan 2 #0): WRAP `0x6daa4546…`, swap `0xb6ce24db…` (CLASSIC, price impact 1.92), pay `0x76870cf5…`, result hash `0x37c34392…`, payee 15 → 20 USDC — tx [`0.0.11716800@1796404564.730113233`](https://hashscan.io/testnet/transaction/0.0.11716800@1796404564.730113233), consensus `1796404569.677113065`, read back and content-verified via mirror node |
 | Integrated HSS schedule (5 Dec) | schedule [`0.0.11732357`](https://hashscan.io/testnet/schedule/0.0.11732357) created through the integrated `hedera-schedule` code path for plan 2 instalment 1 (create tx [`0x2ad13f65…49c`](https://hashscan.io/testnet/transaction/0x2ad13f65f4c266fdec9648e4782bdf260f83d348e8445d06f92251dbe48dc49c), 2.5834 HBAR operator); executed at consensus `1796407036.053146104` — the exact scheduled second; `dueCount` 1 → 2, payer = trigger contract. Mirror-verified |
-| HTS receipt token (SPRC) | **not yet created, recorded honestly:** TokenCreate ≈20.7 HBAR at testnet rates; operator holds 10.03 HBAR after the integrated schedule. Code path implemented and env-gated (`HEDERA_RECEIPT_TOKEN_ID`); one more faucet top-up unblocks it |
+| Trigger V2 + owner withdraw (5 Dec) | [`0xaBA7e25C…2a22`](https://hashscan.io/testnet/contract/0.0.11732472) deployed (tx [`0xcbfd2787…055`](https://hashscan.io/testnet/transaction/0xcbfd27876ff2f1268750506dbb3a9cfc159c51a1510929e979fd60db287dd055)); withdraw 0.5 HBAR proven live (tx [`0x0202bc5b…de`](https://hashscan.io/testnet/transaction/0x0202bc5b2ba4335384d4cc75a8085bdc5dff01e1ea6691c4f19b4be38e6475de), contract 2.0 → 1.5 HBAR) via HTS `cryptoTransfer` — plain value CALLs revert on Hedera (probed live) |
+| HTS receipt token SPRC (5 Dec) | token [`0.0.11732424`](https://hashscan.io/testnet/token/0.0.11732424) created (tx [`0.0.11716800@1796407211.343600789`](https://hashscan.io/testnet/transaction/0.0.11716800@1796407211.343600789)); payee `0.0.11730938` associated + 2,500 units transferred; mirror-verified (symbol SPRC, 2 decimals) |
+| Full integrated loop, plan 3 (5 Dec) | plan-create scheduled HSS [`0.0.11732492`](https://hashscan.io/testnet/schedule/0.0.11732492) on V2 (create tx `0xf3da8284…`); executed at consensus `1796407748.026148420` = exact scheduled second, payer = V2 contract, `dueCount` 0 → 1. Watcher settled 6 USDC on Sepolia: swap [`0x2da09041…`](https://sepolia.etherscan.io/tx/0x2da09041a6133ea6f6730bbca8f9aa2446c79c21e9ce99d4fb71355ab9b1b4f3) (CLASSIC, price impact 1.89), pay [`0x21d8f5ff…`](https://sepolia.etherscan.io/tx/0x21d8f5ff9ef69af79b30caacf0a171ae1d1fd949b288cc85941001f1a94e9cd), payee 20 → 26 USDC, result hash `0xfdc84812…`. HCS audit seq 3 (tx [`0.0.11716800@1796407676.620258440`](https://hashscan.io/testnet/transaction/0.0.11716800@1796407676.620258440), content mirror-verified). SPRC receipt 600 units (tx [`0.0.11716800@1796407680.778423204`](https://hashscan.io/testnet/transaction/0.0.11716800@1796407680.778423204)), payee 2,500 → 3,100 |
 
 Per-instalment Hedera cost at testnet rates (measured): HCS audit
 ≈0.015 HBAR; HSS schedule-create 2.5702 HBAR (operator) + execution
-≈0.12 HBAR (trigger contract); SPRC transfer ≈0.02 HBAR once the token
-exists. One plan = 1 schedule + N audit messages + N receipt transfers.
+≈0.12 HBAR (trigger contract); SPRC transfer ≈0.02 HBAR. One plan =
+1 schedule + N audit messages + N receipt transfers. Token creation was
+a one-time ≈22.4 HBAR (create + associate + first transfer).
 
 ### Run it
 
@@ -308,8 +400,8 @@ tests, Foundry. Everything below runs from a fresh clone.
 
 ```bash
 # 1. Tests — no keys, no network (injected clients)
-cd agent && npm install && npm test        # 109 tests
-cd .. && forge test                        # 22 contract tests
+cd agent && npm install && npm test        # 121 tests
+cd .. && forge test                        # 30 contract tests
 
 # 2. Parse a sentence — no keys needed
 cd agent && npm run build
@@ -459,7 +551,7 @@ agent/                  SetPay Agent (ETHGlobal event work, TypeScript)
   src/uniswap.ts        Uniswap API client + swap execution
   src/settle.ts         guardrailed settlement executor
   src/cli.ts            parse / ens-resolve / plans / quote / demo / watch
-  test/                 109 unit tests (no network, injected clients)
+  test/                 121 unit tests (no network, injected clients)
   deployments.sepolia.json  verified Sepolia addresses + sources
 docs/                   BUILD-SPEC.md, BUILD-LOG.md, PITCH.md (plan + evidence)
 FEEDBACK.md             Uniswap API feedback (required for the Uniswap prize)

@@ -35,8 +35,8 @@
 //
 // Hedera leg (SETPAY_HEDERA=1): plan-create schedules the HSS trigger for
 // instalment 0; every settlement decision (completed or guardrail-refused)
-// publishes an HCS audit message; SPRC receipt transfers run when
-// HEDERA_RECEIPT_TOKEN_ID is set (token create pending faucet top-up).
+// publishes an HCS audit message; SPRC receipt transfers run per
+// completed settlement (token 0.0.11732424, env-overridable).
 // Hedera failures are logged + recorded and never block settlement.
 //
 // Secrets are read from files/env at runtime and never printed:
@@ -83,7 +83,7 @@ import {
   hashscanContract,
   type HederaDeps,
 } from "./hedera.js";
-import { resolvePayeeName, registerEnsV2Name, repairEnsV2Resolver, EnsRejection } from "./ens.js";
+import { resolvePayeeName, registerEnsV2Name, repairEnsV2Resolver, EnsRejection, readPaymentPreference, describePaymentPreference } from "./ens.js";
 import {
   readPlans,
   readDuePlanIds,
@@ -646,6 +646,18 @@ async function cmdPlanCreate(sentence: string, dueNow: boolean) {
   const resolved = await resolveIntentPayee(intent, publicClient);
   console.log(`payee: ${intent.payeeName ?? intent.payee} -> ${resolved.address} (via ${resolved.via})`);
 
+  // ENSIP-31: surface the payee's payment preference at confirmation.
+  // Preference informs; the subscriber's instruction governs.
+  if (intent.payeeName) {
+    const preference = await readPaymentPreference(intent.payeeName, publicClient);
+    const note = describePaymentPreference(preference, {
+      chainId: 11155111,
+      token: intent.tokenSymbol === "USDC" ? "0x94a9D9AC8a22534E3FaCa9F4e7F2E2cf85d5E4C8" : null,
+      tokenSymbol: intent.tokenSymbol,
+    });
+    console.log(`payment-preference: ${note}`);
+  }
+
   const { planId, evidence: planEvidence } = await discoverPlanId(intent, resolved.address, account.address);
 
   const amountInPerInstalment = BigInt(process.env.AGENT_AMOUNT_IN_WEI ?? "2000000000000");
@@ -856,7 +868,7 @@ async function cmdHederaStatus() {
           ...status,
           contractHashscan: hashscanContract(status.contractId),
           topicHashscan: hashscanTopic(status.topicId),
-          note: "Hedera testnet. HTS SPRC receipt token is code-ready and env-gated OFF until the token is created after a faucet top-up (checkpoint 6 Dec 12:00 WITA).",
+          note: "Hedera testnet. HTS SPRC receipt token 0.0.11732424 live; one receipt transfer per completed settlement.",
         },
         null,
         2,

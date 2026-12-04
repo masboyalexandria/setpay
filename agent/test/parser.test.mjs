@@ -133,3 +133,27 @@ test("reject: zero amount", () => {
 test("reject: empty sentence", () => {
   assert.throws(() => parseIntent("   "), ParseRejection);
 });
+
+test("ENS subname payee parses whole (agent.setpaydemo.eth)", () => {
+  const i = parseIntent("pay 5 USDC to agent.setpaydemo.eth every week, 4 times");
+  assert.equal(i.payeeName, "agent.setpaydemo.eth");
+  assert.equal(i.payee, null);
+});
+
+test("DNS name payee parses (resolution decides later, not the parser)", () => {
+  const i = parseIntent("pay 5 USDC to budi.xyz every week, 4 times");
+  assert.equal(i.payeeName, "budi.xyz");
+});
+
+test("decimal amount is not mistaken for a name", () => {
+  const i = parseIntent(`pay 5.5 USDC to ${ADDR} every week, 4 times`);
+  assert.equal(i.amountHuman, "5.5");
+  assert.equal(i.payeeName, null);
+});
+
+test("two names are ambiguous", () => {
+  assert.throws(
+    () => parseIntent("pay 5 USDC to andi.eth or budi.eth every week, 4 times"),
+    /ambigu/,
+  );
+});

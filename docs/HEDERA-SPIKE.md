@@ -182,3 +182,59 @@ Blokir saldo di addendum sebelumnya TERBUKA dan jadwal terintegrasi sudah diekse
 - **Faucet diklaim via browser** (portal.hedera.com/faucet, jalur alamat-saja): +10 HBAR, tx `0.0.2@1796406693.699528047` (5 Des 01:51 WITA). Saldo operator 2,61 → 12,61 HBAR. Klaim berikutnya 6 Des ~01:51 WITA; jalur akun portal = 100 HBAR/hari.
 - **Jadwal HSS terintegrasi:** schedule [`0.0.11732357`](https://hashscan.io/testnet/schedule/0.0.11732357), create tx `0x2ad13f65f4c266fdec9648e4782bdf260f83d348e8445d06f92251dbe48dc49c` (2,5834 HBAR operator), eksekusi consensus `1796407036.053146104` = detik terjadwal persis, dueCount 1→2, payer kontrak pemicu. Terverifikasi mirror node.
 - **HTS masih menunggu:** kebutuhan leg3b ≈21,8 HBAR; saldo kini 10,03 HBAR. Klaim 6 Des 01:51 (+10) → 20,03, masih kurang ≈1,8. Penutup: klaim akun portal 100 HBAR (langkah tangan Mas, sesi 6 Des) atau verdict berbalik DO NOT SELECT pada checkpoint 6 Des 12:00 WITA. Bukti HSS+HCS terintegrasi berdiri apa pun keputusan track-nya.
+
+## Addendum final 5 Des 2026 ~02:20 WITA — ketiga kaki LIVE terintegrasi, verdict SELECT final
+
+Pendanaan terbuka penuh: Mas mengklaim faucet 10 + 100 HBAR (akun portal),
+saldo operator 110,03 HBAR. Semua langkah di bawah terverifikasi mirror node.
+
+- **HTS ✅ LIVE:** token SPRC `0.0.11732424` ("SetPay Instalment Receipt",
+  2 desimal, treasury operator) dibuat via `leg3b-token.mjs` — create tx
+  `0.0.11716800@1796407211.343600789`, associate tx
+  `0.0.11716800@1796407223.231079265`, transfer awal 2.500 unit tx
+  `0.0.11716800@1796407223.904723836`. Biaya leg: 110,03 → 87,65 HBAR.
+  `HEDERA_RECEIPT_TOKEN_ID` kini default `0.0.11732424` di modul (env
+  kosong = nonaktif eksplisit).
+- **Trigger V2 + owner-withdraw ✅ LIVE:** `InstalmentTrigger` V2
+  `0xaBA7e25Cf4511064B150c29850E44dB3d95C2a22` (`0.0.11732472`, sumber
+  `src/InstalmentTrigger.sol` di repo, 8 forge test baru) — schedule
+  hanya owner, withdraw float eksekusi ke owner via HTS `cryptoTransfer`
+  (0x167). Temuan live: `call{value}`/`transfer` dari saldo kontrak ke
+  EOA selalu revert di Hedera (diprobe dua kontrak); precompile adalah
+  jalurnya (struct `AccountAmount` wajib `isApproval`, urutan argumen
+  `cryptoTransfer(TransferList, TokenTransferList[])`). Bukti: deploy tx
+  `0xcbfd2787…`, withdraw 0,5 HBAR tx `0x0202bc5b…` (2,0 → 1,5 HBAR),
+  re-fund ke 2,0. Modul menunjuk V2; V1 spike tetap bukti historis.
+- **Loop penuh terintegrasi ✅ (plan 3):** `plan-create "pay 6 USDC to
+  setpaydemo.eth every week, 2 times" --due-now` (SETPAY_HEDERA=1) →
+  Lasna plan 3 (tx `0x463674f1…`) + HSS schedule `0.0.11732492` di V2
+  (create tx `0xf3da8284…`, expiry 1796407748). Watcher settle instalment
+  0: WRAP `0xfb394b69…`, swap `0x2da09041…` (CLASSIC, priceImpact 1.89),
+  bayar `0x21d8f5ff…`, payee 20 → 26 USDC, result hash `0xfdc84812…`.
+  HCS seq 3 (tx `0.0.11716800@1796407676.620258440`, isi terverifikasi
+  mirror). SPRC receipt 600 unit (tx
+  `0.0.11716800@1796407680.778423204`), payee 2.500 → 3.100. Schedule
+  dieksekusi consensus `1796407748.026148420` = detik terjadwal persis,
+  payer kontrak V2, dueCount 0 → 1, saldo V2 1,879 HBAR.
+- **Tes:** agent **121/121** (109 + 8 ENS baru + 4 parser baru), forge
+  **30/30** (22 + 8 InstalmentTrigger). Checkpoint 6 Des 12:00 tidak
+  lagi relevan — syarat pendanaan terpenuhi 5 Des 02:00.
+
+### Validator re-run (sesudah integrasi penuh)
+
+| Kriteria | Skor | Bobot | Temuan kunci |
+|---|---|---|---|
+| Innovation | 3/5 | 10% | Jadwal HSS + audit HCS + receipt HTS + settlement Uniswap lintas-chain, semua live |
+| Feasibility | 5/5 | 10% | Ketiga kaki terbukti on-chain + terintegrasi ke runtime |
+| Execution | 4/5 | 20% | Modul terintegrasi, loop plan 3 penuh, 121+30 tes hijau |
+| Integration | 4/5 | 15% | HSS trigger + HCS per keputusan (termasuk penolakan) + SPRC per settlement |
+| Validation | 2/5 | 15% | Uji pengguna eksternal = sesi Mas 6 Des (belum jalan) |
+| Success | 4/5 | 20% | Terkuantifikasi: 1 plan = 1 schedule + N pesan HCS + N transfer SPRC; biaya terukur |
+| Pitch | 4/5 | 10% | Seksi README Hedera lengkap + tabel bukti; segmen video menunggu rekaman Mas 6 Des |
+
+**Total tertimbang ≈ 26/35 (≈74%)**, naik dari ≈59% saat spike.
+**VERDICT FINAL: SELECT Hedera (Smartest DeFi Agent) sebagai partner
+prize ketiga** — ketiga kaki (HSS `0.0.11732492` di V2, HCS topik
+`0.0.11730908` seq 3, HTS token `0.0.11732424`) terbukti live dan
+terintegrasi. Sisa: segmen video Hedera (rekaman Mas 6 Des) + validasi
+pengguna sesi 6 Des.
