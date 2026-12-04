@@ -24,7 +24,11 @@ evidence): `GET /tokens`, `POST /check_approval`, `POST /quote` (routings
 `x-universal-router-version: 2.1.2`; AI-agent attribution sent via the
 `X-Agent-Info` header; Permit2 left on. Client types were handwritten from
 the live response shapes and cross-checked against the integration guide —
-we did not generate them from the OpenAPI spec.
+we did not generate them from the OpenAPI spec. For the record, endpoints
+we did **not** use: `/order` was never called (UniswapX has no testnet
+fillers; our client rejects `DUTCH_V2`/`DUTCH_V3` quotes explicitly on
+Sepolia rather than attempting an order), and no other endpoint is claimed
+anywhere in this file.
 
 Live Sepolia transactions executed through the API (testnet tokens; the
 Sepolia pool price is a testnet artifact — 0.00001 WETH quoted ≈3.8k USDC —
@@ -35,6 +39,10 @@ so instalments are tiny by design):
 - Instalment swaps: `0x5e5e7f9814997bc8f5b43fc30576ef739011ab04d03b80f7769298a33e1d2f30`,
   `0x97972bcc1ad74cf807add9b1f9b88cb120422664341c87d35246d3a5fe80f480`,
   `0xd127b64096008682170a4d32438f0e286db2227894a88794f2967841c2d4cb90`
+- Final instalment's USDC payment to the ENSv2-resolved payee:
+  `0x2bf955381f7a825c4f27051a85760382d223f2b2ec654592dac283f9e70303e5`
+  (payee balance 10 → 15 USDC; the three instalments moved it 0 → 5 → 10 →
+  15 USDC)
 
 ## What worked well
 
@@ -54,11 +62,11 @@ so instalments are tiny by design):
   change the request or retry it; our client retries only
   `UpstreamTimeoutError` unchanged, per the docs.
 - **Quote quality on Sepolia.** Observed latencies: `/check_approval`
-  142–749 ms, `/quote` 477–1,132 ms, `/swap` ~211 ms. Every first quote we
-  received was directly broadcastable after `eth_call` simulation — no
-  stale-quote reverts in five live executions (our 30-second refresh guard
-  is implemented and unit-tested but never triggered in practice). We never
-  approached the 6 req/s default rate limit.
+  142–749 ms, `/quote` 477–1,132 ms, `/swap` ~211 ms. In the five live
+  executions below, each quote passed `eth_call` simulation and broadcast
+  without a stale-quote revert; our client additionally refuses to
+  broadcast a quote older than 30 seconds (implemented and unit-tested).
+  No 429 responses were observed during the build.
 
 ## Workshop and onboarding (3 Dec 2026, "How to Navigate the Uniswap Stack")
 
@@ -69,8 +77,7 @@ so instalments are tiny by design):
   `0x7E4f6c5e954Da5c61B3423D81E2277431Ac043f3`) and saved the snapshot with
   sources in our repo — and the routing-field branching, which we encoded
   as an explicit assertion (`CLASSIC`/`WRAP`/`UNWRAP` → `/swap`;
-  `DUTCH_V2`/`DUTCH_V3` → explicit rejection on testnet). We did not use
-  the Uniswap agent skills; docs + live calls were enough.
+  `DUTCH_V2`/`DUTCH_V3` → explicit rejection on testnet).
 - **The `x-permit2-enabled` opt-out** is something we first learned from the
   workshop slide. We kept Permit2 on — the signature is part of our
   per-instalment evidence chain — but the option deserves a prominent place
@@ -113,6 +120,13 @@ so instalments are tiny by design):
   viable pairs by trial quote. A testnet pair/pool hint (or a
   seeded-liquidity note in the docs) would help hackathon teams pick a demo
   pair that works first try.
+- **`priceImpact` semantics on testnet pools.** Our settlement executor
+  asserts that a quote's `priceImpact` is present and within a configured
+  bound before signing anything. The spike quote reported `priceImpact`
+  1.15 against the unrealistic Sepolia pool price (≈3,825 USDC for
+  0.00001 WETH). Documenting the field's units and the ranges to expect
+  when testnet pool prices are artifacts would help teams set sane bounds
+  instead of guessing.
 
 ## Requests
 
@@ -131,12 +145,15 @@ so instalments are tiny by design):
    prices are not realistic.
 7. Surface the `x-permit2-enabled` opt-out and the routing-field branching
    prominently in the integration guide, matching the workshop slide.
+8. Document `priceImpact` units and expected ranges, including what values
+   look like against thin or seeded testnet pools.
 
 ## Numbers from our build
 
-- 5 live Sepolia swaps executed via the API during the event (4 `CLASSIC`
-  WETH→USDC instalment/spike swaps + 1 `WRAP` ETH→WETH), tx hashes above.
+- 5 live Sepolia executions via the API during the event: 4 `CLASSIC`
+  WETH→USDC swaps (1 spike + 3 instalments) and 1 `WRAP` ETH→WETH, tx
+  hashes above.
 - 3 full instalments settled end-to-end (swap → USDC paid to an
-  ENSv2-resolved payee), plus 1 spike swap.
-- Rate limits: peak usage was a few requests per minute against the 6 req/s
-  default; no 429s observed.
+  ENSv2-resolved payee), plus the spike swap.
+- Rate limits: no 429 responses observed during the build; our usage was
+  a handful of calls per instalment, far below the 6 req/s default.
