@@ -17,18 +17,37 @@
 //   UNISWAP_API_KEY       (env override)
 // Guardrails: AGENT_DAILY_CAP_USDC (default 100), SETPAY_KILL_SWITCH=1.
 
-import { createPublicClient, createWalletClient, http, parseUnits, formatUnits, formatEther, defineChain } from "viem";
+import { createPublicClient, createWalletClient, http, parseUnits, formatUnits, formatEther, defineChain, encodeFunctionData } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { sepolia } from "viem/chains";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
+import { fileURLToPath } from "node:url";
 
 import { parseIntent, ParseRejection } from "./parser.js";
-import { createUniswapClient, executeSwapViaApi, SEPOLIA_TOKENS } from "./uniswap.js";
-import { settleInstalment, GuardrailRejection, type PlanTerms } from "./settle.js";
+import { createUniswapClient, executeSwapViaApi, SEPOLIA_TOKENS, SEPOLIA_UNIVERSAL_ROUTER_2_1_2 } from "./uniswap.js";
+import {
+  settleInstalment,
+  executeDueInstalment,
+  executorPlanFromLocal,
+  InMemorySettlementStore,
+  GuardrailRejection,
+  type PlanTerms,
+} from "./settle.js";
 import { resolvePayeeName, registerEnsV2Name, repairEnsV2Resolver, EnsRejection } from "./ens.js";
-import { readPlans, readDuePlanIds, findMatchingPlan, createPlanForIntent, DueDedup, LASNA_RPC, LASNA_CHAIN_ID } from "./plans.js";
+import {
+  readPlans,
+  readDuePlanIds,
+  findMatchingPlan,
+  createPlanForIntent,
+  DueDedup,
+  PlanRegistry,
+  FilePlanStore,
+  approveCeiling,
+  LASNA_RPC,
+  LASNA_CHAIN_ID,
+} from "./plans.js";
 
 const SEPOLIA_RPC = process.env.SEPOLIA_RPC ?? "https://ethereum-sepolia-rpc.publicnode.com";
 const EXPLORER = "https://sepolia.etherscan.io/tx/";
@@ -229,20 +248,67 @@ async function runDemo(sentence: string, settleNow: boolean) {
   }
 
   const dailyCapUsdc = parseUnits(process.env.AGENT_DAILY_CAP_USDC ?? "100", 6);
+  // 0.000002 WETH per instalment (quotes ~748 USDC testnet, impact 0.61%):
+  // tiny by design — Sepolia pool prices are testnet artifacts, and the
+  // agent's Sepolia ETH must stretch across demo/video runs.
+  const amountInPerInstalment = BigInt(process.env.AGENT_AMOUNT_IN_WEI ?? "2000000000000");
+  const amountUsdc = intent.tokenSymbol === "USDC" ? intent.amountWei : parseUnits("5", 6);
+
+  // Durable plan book: paymentsDone/ledger persist across runs, so repeat
+  // demo runs settle the NEXT instalment instead of re-paying instalment 0.
+  const statePath =
+    process.env.SETPAY_STATE_FILE ?? fileURLToPath(new URL("../.setpay-state.json", import.meta.url));
+  const registry = new PlanRegistry(new FilePlanStore(statePath));
+  let localPlan = registry.getPlan(planId);
+  if (!localPlan) {
+    localPlan = registry.createPlan({
+      intent,
+      resolvedPayee: resolved.address,
+      payer: account.address,
+      ceiling: approveCeiling({
+        amountUsdc,
+        payments: intent.payments,
+        tokenOut: SEPOLIA_TOKENS.USDC,
+        spender: SEPOLIA_UNIVERSAL_ROUTER_2_1_2,
+        approvedAt: Date.now(),
+      }),
+      tokenIn: SEPOLIA_TOKENS.WETH,
+      amountInPerInstalment,
+      amountUsdc,
+      planId,
+      onChainPlanId: planId === "local" ? undefined : planId,
+    });
+    console.log(`registry: plan ${planId} recorded (ceiling ${formatUnits(localPlan.ceiling.ceilingUsdc, 6)} USDC approved, pay per use)`);
+  }
+  evidence.registry = {
+    planId: localPlan.planId,
+    status: localPlan.status,
+    paymentsDone: localPlan.paymentsDone,
+    payments: localPlan.payments,
+    spentUsdc: formatUnits(localPlan.spentUsdc, 6),
+    ceilingUsdc: formatUnits(localPlan.ceiling.ceilingUsdc, 6),
+    nextDueAt: localPlan.nextDueAt,
+  };
+  if (localPlan.status === "completed") {
+    console.log(`registry: plan ${planId} already completed (${localPlan.paymentsDone}/${localPlan.payments}) — nothing to settle`);
+    console.log(JSON.stringify(evidence, null, 2));
+    return;
+  }
+
   const plan: PlanTerms = {
     planId,
     payee: resolved.address,
-    amountUsdc: intent.tokenSymbol === "USDC" ? intent.amountWei : parseUnits("5", 6),
+    amountUsdc,
     payments: intent.payments,
-    paymentsDone: 0,
+    paymentsDone: localPlan.paymentsDone,
     tokenIn: SEPOLIA_TOKENS.WETH,
-    // 0.000002 WETH per instalment (quotes ~748 USDC testnet, impact 0.61%):
-    // tiny by design — Sepolia pool prices are testnet artifacts, and the
-    // agent's Sepolia ETH must stretch across demo/video runs.
-    amountInPerInstalment: BigInt(process.env.AGENT_AMOUNT_IN_WEI ?? "2000000000000"),
+    amountInPerInstalment,
   };
   const guardrails = { dailyCapUsdc, killSwitch: process.env.SETPAY_KILL_SWITCH === "1" };
-  const ledger = { spentTodayUsdc: 0n, paidUnderPlanUsdc: 0n };
+  const ledger = {
+    spentTodayUsdc: registry.spentSince(Date.now() - 24 * 3600 * 1000),
+    paidUnderPlanUsdc: localPlan.spentUsdc,
+  };
 
   const executeSwap = async (amountIn: bigint) => {
     const res = await executeSwapViaApi({
@@ -267,6 +333,28 @@ async function runDemo(sentence: string, settleNow: boolean) {
     const receipt = await publicClient.waitForTransactionReceipt({ hash });
     if (receipt.status !== "success") throw new Error(`USDC transfer ${hash} reverted`);
     return hash;
+  };
+  const simulatePay = async (to: string, amountUsdc: bigint) => {
+    await publicClient.call({
+      account: account.address as `0x${string}`,
+      to: SEPOLIA_TOKENS.USDC as `0x${string}`,
+      data: encodeFunctionData({ abi: ERC20_ABI, functionName: "transfer", args: [to as `0x${string}`, amountUsdc] }),
+    });
+  };
+  const getPayeeUsdcBalance = async (address: string): Promise<bigint> =>
+    publicClient.readContract({
+      address: SEPOLIA_TOKENS.USDC as `0x${string}`,
+      abi: ERC20_ABI,
+      functionName: "balanceOf",
+      args: [address as `0x${string}`],
+    });
+  const getReceipt = async (hash: string) => {
+    try {
+      const receipt = await publicClient.getTransactionReceipt({ hash: hash as `0x${string}` });
+      return { status: receipt.status };
+    } catch {
+      return null;
+    }
   };
 
   // Guardrail proof: an instalment above the daily cap is rejected whole.
@@ -305,7 +393,34 @@ async function runDemo(sentence: string, settleNow: boolean) {
     args: [resolved.address as `0x${string}`],
   });
 
-  const settled = await settleInstalment({ plan, guardrails, ledger, executeSwap, transferUsdc, log: jsonLog });
+  // Full executor: ENS re-resolution -> guardrails -> quote assertions
+  // (routing/price-impact/Permit2 ceiling) -> swap -> pay simulation ->
+  // pay -> registry record, with reconcile-before-retry on any failure.
+  const settled = await executeDueInstalment({
+    plan: executorPlanFromLocal(localPlan),
+    guardrails,
+    ledger,
+    resolveEns: (name) => resolvePayeeName(name, publicClient),
+    uniswap: { client: uniswapClient(), account, publicClient, walletClient },
+    simulatePay,
+    transferUsdc,
+    getReceipt,
+    getPayeeUsdcBalance,
+    store: new InMemorySettlementStore(),
+    registry,
+    refreshState: async () => {
+      const fresh = registry.getPlan(planId);
+      if (!fresh) return null;
+      return {
+        plan: executorPlanFromLocal(fresh),
+        ledger: {
+          spentTodayUsdc: registry.spentSince(Date.now() - 24 * 3600 * 1000),
+          paidUnderPlanUsdc: fresh.spentUsdc,
+        },
+      };
+    },
+    log: jsonLog,
+  });
 
   // Public RPC reads can lag a block behind the receipt; re-read until the
   // payment is visible (bounded) so the evidence never prints a stale 0.
@@ -326,6 +441,12 @@ async function runDemo(sentence: string, settleNow: boolean) {
     swapExplorer: `${EXPLORER}${settled.swapTxHash}`,
     payTxHash: settled.payTxHash,
     payExplorer: `${EXPLORER}${settled.payTxHash}`,
+    instalmentIndex: settled.instalmentIndex,
+    routing: settled.routing,
+    priceImpact: settled.priceImpact,
+    resolvedPayee: settled.resolvedPayee,
+    resolvedVia: settled.resolvedVia,
+    resultHash: settled.record.resultHash,
     amountPaidUsdc: formatUnits(settled.amountPaidUsdc, 6),
     payeeUsdcBefore: formatUnits(payeeBefore, 6),
     payeeUsdcAfter: formatUnits(payeeAfter, 6),

@@ -244,6 +244,23 @@ export interface ExecuteSwapArgs {
   chainId?: number;
   /** Routers a swap tx may target. Defaults to Universal Router 2.1.2 Sepolia. */
   routerAllowlist?: string[];
+  /**
+   * Pre-broadcast quote assertion (settlement guardrails, BUILD-SPEC §12.1.2-3):
+   * invoked after the routing assertion and BEFORE Permit2 signing, /swap,
+   * simulation, or broadcast. Throwing here aborts the swap with nothing
+   * signed or sent — this is where price-impact, quote↔plan consistency,
+   * and Permit2-ceiling checks live.
+   */
+  assertQuote?: (ctx: {
+    routing: string;
+    quote: Record<string, any>;
+    permitData: Record<string, any> | null;
+    tokenIn: string;
+    tokenOut: string;
+    amountIn: bigint;
+    swapper: string;
+    fetchedAt: number;
+  }) => void | Promise<void>;
   now?: () => number;
   log?: (event: Record<string, unknown>) => void;
 }
@@ -316,6 +333,17 @@ export async function executeSwapViaApi(args: ExecuteSwapArgs): Promise<ExecuteS
     routing: quoteRes.routing,
     amountOut: quoteRes.quote?.output?.amount,
     priceImpact: quoteRes.quote?.priceImpact,
+  });
+  // Guardrail assertion point: still nothing signed, nothing broadcast.
+  await args.assertQuote?.({
+    routing: quoteRes.routing,
+    quote: quoteRes.quote,
+    permitData: quoteRes.permitData,
+    tokenIn: args.tokenIn,
+    tokenOut: args.tokenOut,
+    amountIn: args.amountIn,
+    swapper,
+    fetchedAt: quoteRes.fetchedAt,
   });
 
   // 3. Permit2 signature (paired with permitData, bound to this quote).
