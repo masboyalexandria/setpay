@@ -1,9 +1,10 @@
 // ens-verify-live — read-only verification of every ENS claim the
 // README makes (BUILD-SPEC §14.2.13). Run after ens-live.mjs writes.
 // Claims that do not pass here must not appear in the README.
-import { createPublicClient, http, namehash, toHex } from "viem";
+import { createPublicClient, http, namehash, toHex, decodeAbiParameters, parseAbiParameters, recoverTypedDataAddress } from "viem";
 import { sepolia } from "viem/chains";
 import { normalize, packetToBytes } from "viem/ens";
+import { readFileSync } from "node:fs";
 
 const RPC = process.env.SEPOLIA_RPC ?? "https://ethereum-sepolia-rpc.publicnode.com";
 const pub = createPublicClient({ chain: sepolia, transport: http(RPC) });
@@ -51,5 +52,76 @@ const pref = await pub.readContract({ address: resolver, abi: RES_ABI, functionN
 check("ENSIP-31 payment-preference present", pref !== "0x" && pref.length > 2, pref);
 
 const reg25key = await pub.getEnsText({ name: normalize("agent.setpaydemo.eth"), key: "agent-context", universalResolverAddress: UR_PROXY }).catch(() => null);
+
+// ENSIP-25 / ERC-8004 two-way loop
+const IDENTITY_REGISTRY = "0x8004a818bfb912233c491871b3d84c89a494bd9e";
+const REGISTRY_7930 = "0x0001000003aa36a7148004a818bfb912233c491871b3d84c89a494bd9e";
+const IDREG_ABI = [
+  { name: "tokenURI", type: "function", stateMutability: "view", inputs: [{ type: "uint256" }], outputs: [{ type: "string" }] },
+  { name: "ownerOf", type: "function", stateMutability: "view", inputs: [{ type: "uint256" }], outputs: [{ type: "address" }] },
+];
+let agentId = null;
+try {
+  agentId = BigInt(JSON.parse(readFileSync("/home/hatch/workspace/ethglobal-agentic-markets/ens-8004-evidence.json", "utf8")).agentId);
+} catch {}
+if (agentId !== null) {
+  const uri = await pub.readContract({ address: IDENTITY_REGISTRY, abi: IDREG_ABI, functionName: "tokenURI", args: [agentId] });
+  const file = JSON.parse(Buffer.from(uri.split(",")[1], "base64").toString());
+  const ensSvc = file.services?.find((s) => s.name === "ENS");
+  check("ERC-8004 registration file names agent.setpaydemo.eth", ensSvc?.endpoint === "agent.setpaydemo.eth", ensSvc?.endpoint);
+  const regEntry = file.registrations?.find((r) => r.agentRegistry === `eip155:11155111:${IDENTITY_REGISTRY}`);
+  check("ERC-8004 registrations[] points back at registry+agentId", regEntry?.agentId === Number(agentId), JSON.stringify(regEntry));
+  const owner = await pub.readContract({ address: IDENTITY_REGISTRY, abi: IDREG_ABI, functionName: "ownerOf", args: [agentId] });
+  check("ERC-8004 agent owned by agent wallet", owner.toLowerCase() === AGENT.toLowerCase(), owner);
+  const key25 = `agent-registration[${REGISTRY_7930}][${agentId.toString()}]`;
+  const v25 = await pub.getEnsText({ name: normalize("agent.setpaydemo.eth"), key: key25, universalResolverAddress: UR_PROXY });
+  check("ENSIP-25 agent-registration record = 1", v25 === "1", v25);
+} else {
+  check("ERC-8004 agentId known", false, "evidence file missing");
+}
+
+// EAC narrow grant: hot key wrote setpay:status; out-of-scope writes refused
+let hotKey = null;
+try {
+  hotKey = JSON.parse(readFileSync("/home/hatch/workspace/ethglobal-agentic-markets/ens-eac-evidence.json", "utf8")).hotKey;
+} catch {}
+const status = await pub.getEnsText({ name: normalize("agent.setpaydemo.eth"), key: "setpay:status", universalResolverAddress: UR_PROXY });
+check("hot-key setpay:status record present", !!status, (status ?? "").slice(0, 80));
+if (hotKey) {
+  const node = namehash("agent.setpaydemo.eth");
+  const FULL_ABI = [
+    { name: "setAddr", type: "function", stateMutability: "nonpayable", inputs: [{ type: "bytes32" }, { type: "address" }], outputs: [] },
+    { name: "setText", type: "function", stateMutability: "nonpayable", inputs: [{ type: "bytes32" }, { type: "string" }, { type: "string" }], outputs: [] },
+    { name: "EACUnauthorizedAccountRoles", type: "error", inputs: [{ type: "uint256" }, { type: "uint256" }, { type: "address" }] },
+  ];
+  async function refused(req) {
+    try { await pub.simulateContract({ account: hotKey, ...req }); return false; }
+    catch (e) { return /EACUnauthorizedAccountRoles/.test(JSON.stringify(e, (k, v) => (typeof v === "bigint" ? v.toString() : v))); }
+  }
+  check("hot key setAddr refused (EAC)", await refused({ address: resolver, abi: FULL_ABI, functionName: "setAddr", args: [node, hotKey] }));
+  check("hot key setText(description) refused (EAC)", await refused({ address: resolver, abi: FULL_ABI, functionName: "setText", args: [node, "description", "x"] }));
+}
+
+// ENSIP-28 owned-account listing + Consent proof
+const node = namehash("agent.setpaydemo.eth");
+const listing = await pub.readContract({ address: resolver, abi: RES_ABI, functionName: "data", args: [node, "accounts[11155111]"] });
+check("ENSIP-28 accounts[11155111] lists agent wallet", listing.toLowerCase() === ("0x000000000000000000000000" + AGENT.slice(2).toLowerCase()), listing);
+const proofKey = `accounts[11155111][${AGENT.toLowerCase()}]`;
+const proof = await pub.readContract({ address: resolver, abi: RES_ABI, functionName: "data", args: [node, proofKey] });
+try {
+  const [exp, sig] = decodeAbiParameters(parseAbiParameters("uint256, bytes"), proof);
+  const rec = await recoverTypedDataAddress({
+    domain: { name: "ENS Name Owned Accounts", version: "1", chainId: 11155111 },
+    types: { Consent: [{ name: "node", type: "bytes32" }, { name: "accountChainId", type: "uint256" }, { name: "account", type: "address" }, { name: "expiresAt", type: "uint256" }] },
+    primaryType: "Consent",
+    message: { node, accountChainId: 11155111n, account: AGENT, expiresAt: exp },
+    signature: sig,
+  });
+  const now = BigInt(Math.floor(Date.now() / 1000));
+  check("ENSIP-28 Consent proof ecrecovers to listed account", rec.toLowerCase() === AGENT.toLowerCase() && exp > now, `expiresAt ${exp}`);
+} catch (e) {
+  check("ENSIP-28 Consent proof ecrecovers to listed account", false, e.shortMessage ?? e.message.slice(0, 120));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

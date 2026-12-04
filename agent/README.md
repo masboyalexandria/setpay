@@ -124,7 +124,17 @@ Secrets are read from files/env at runtime and never printed or committed:
     polls and skipped it (foreign payer) — it settles agent-payer plans only.
 - ENSv2: `setpaydemo.eth` registered on Sepolia ENSv2
   (register tx `0xccaa7329c3bd260270715dcf7a40a83de9b30e38bad38ab1423b4b6c20a8fce1`),
-  resolves via UniversalResolverV2 to the demo payee.
+  resolves via the canonical UR proxy to the demo payee; re-resolved at
+  settlement (changed resolution = refusal). Agent namespace live
+  5 Dec: UserRegistry `0x30D894a3d79D2cf8BF1DFA6f7E07102D85453DE9`,
+  `agent.setpaydemo.eth` → agent wallet, ENSIP-26 identity records,
+  ENSIP-31 payment-preference on the parent, ERC-8004 agent #11632 with
+  a verified ENSIP-25 loop, EAC hot key scoped to `setpay:status`
+  (out-of-scope writes refused), ENSIP-28 owned-account Consent proof.
+  Verify everything read-only: `node ens-verify-live.mjs` (19 checks).
+  Write scripts: `ens-live.mjs`, `ens-8004.mjs`, `ens-eac.mjs`,
+  `ens-28.mjs` (all simulate-before-broadcast). Full audit section in
+  the root README.
 - Lasna plan: plan #2 created by the agent
   (tx `0xc1c4930334de2da27bf17b424439ae08571351c2ef15c82bec744bc129182cf2`).
 
