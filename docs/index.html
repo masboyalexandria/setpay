@@ -69,11 +69,15 @@
   every settlement re-checks the ceiling, allowlist, and ENS resolution.</p>
 
   <h2>Run it yourself</h2>
-  <p>Clone the repo, then from <code>agent/</code>:</p>
-  <p><code>npm install &amp;&amp; npm run cli -- demo</code></p>
-  <p>Tests: agent 121/121, contracts 30/30 (Foundry) — including anti-double-payment and
-  kill-switch cases. Uniswap API feedback from building this is in <code>FEEDBACK.md</code>
-  at the repo root.</p>
+  <p>Clone the repo, then from <code>agent/</code> — no keys needed:</p>
+  <p><code>npm install &amp;&amp; npm test</code></p>
+  <p>That runs the full agent suite: 121/121 tests, including anti-double-payment and
+  kill-switch cases (contracts: 30/30 Foundry). The proof hashes above are the
+  no-setup audit path — every settlement is clickable on Sepolia Etherscan / HashScan.</p>
+  <p>Optional live run (settles a real testnet instalment; needs your own funded
+  Sepolia wallet key and a Uniswap API key):</p>
+  <p><code>AGENT_KEY_FILE=/path/to/sepolia-key.txt UNISWAP_API_KEY=&lt;key&gt; npm run demo</code></p>
+  <p>Uniswap API feedback from building this is in <code>FEEDBACK.md</code> at the repo root.</p>
 </main>
 </body>
 </html>

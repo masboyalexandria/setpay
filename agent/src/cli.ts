@@ -102,7 +102,15 @@ const EXPLORER = "https://sepolia.etherscan.io/tx/";
 
 function readSecretFile(envName: string, fallback: string): string {
   const path = process.env[envName] ?? fallback;
-  return readFileSync(path.replace(/^~/, homedir()), "utf8").trim();
+  try {
+    return readFileSync(path.replace(/^~/, homedir()), "utf8").trim();
+  } catch {
+    throw new Error(
+      `Missing secret file for ${envName}: ${path}. ` +
+        `Point ${envName} at a file containing the value, ` +
+        `or run the keyless test suite instead: npm test`,
+    );
+  }
 }
 
 function agentAccount() {
