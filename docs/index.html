@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SetPay Agent — live proof on Sepolia</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#080c18;color:#e8eef7;margin:0;padding:2rem 1rem;line-height:1.55}
+  main{max-width:760px;margin:0 auto}
+  h1{font-size:2rem;margin:.2rem 0}
+  .tag{color:#9fc3e8}
+  code{background:#121a2e;padding:.15rem .35rem;border-radius:4px;word-break:break-all}
+  a{color:#7cc4ff}
+  .card{background:#0e1626;border:1px solid #22314f;border-radius:10px;padding:1rem 1.2rem;margin:1rem 0}
+  .cmd{font-size:1.05rem}
+</style>
+</head>
+<body>
+<main>
+  <p class="tag">ETHGlobal Agentic Markets — Continuity Track</p>
+  <h1>SetPay Agent</h1>
+  <p>Recurring crypto subscriptions, settled in any token via Uniswap. You approve a
+  ceiling once; the agent pays each instalment by ENS name, inside hard spending caps
+  and a recipient/contract allowlist.</p>
+
+  <div class="card">
+    <p class="cmd">Try the sentence it ran live, three times, on Sepolia:</p>
+    <p><code>pay 5 USDC to setpaydemo.eth every week, 4 times</code></p>
+  </div>
+
+  <h2>Proof (Sepolia, click to audit)</h2>
+  <ul>
+    <li>Live Uniswap swap (CLASSIC, Permit2, simulated before broadcast):
+      <a href="https://sepolia.etherscan.io/tx/0x80abb1298b6e8e709ff8bd55fd686f3594104f710c7f854a0e65e935d7fb2f80">0x80abb1…2a755</a></li>
+    <li>Subscription plan created on-chain:
+      <a href="https://sepolia.etherscan.io/tx/0xc1c4930334de2da27bf17b424439ae08571351c2ef15c82bec744bc129182cf2">0xc1c493…82cf2</a></li>
+    <li>WRAP through the Uniswap API:
+      <a href="https://sepolia.etherscan.io/tx/0x84a66f4d5431697ebc3441d5b3e92512ab4c3f0b933446ba3144f231278befc7">0x84a66f…278befc7</a></li>
+    <li>Swap for instalment settlement:
+      <a href="https://sepolia.etherscan.io/tx/0xd127b64096008682170a4d32438f0e286db2227894a88794f2967841c2d4cb90">0xd127b6…cb90</a></li>
+    <li>Instalment paid to the payee (balance 10 → 15 USDC):
+      <a href="https://sepolia.etherscan.io/tx/0x2bf955381f7a825c4f27051a85760382d223f2b2ec654592dac283f9e70303e5">0x2bf955…03e5</a></li>
+    <li><code>setpaydemo.eth</code> registered on ENSv2 Sepolia, resolution verified:
+      <a href="https://sepolia.etherscan.io/tx/0xccaa7329c3bd260270715dcf7a40a83de9b30e38bad38ab1423b4b6c20a8fce1">0xccaa73…fce1</a></li>
+    <li>Autonomous watcher instalment (agent settled on its own; payee 15 → 20 USDC, no double-pay):
+      swap <a href="https://sepolia.etherscan.io/tx/0xb6ce24dba91add8d2be3e44987eeb896221c46322f3b60a4fb81550c6deb2191">0xb6ce24…2191</a>,
+      pay <a href="https://sepolia.etherscan.io/tx/0x76870cf593ea1e2f2ebd474efee15fc30e0f7354e7739105912f0791aea4578a">0x76870c…578a</a></li>
+    <li>Agent identity written to ENS: <code>agent.setpaydemo.eth</code> carries ENSIP-26 identity and
+      ENSIP-31 payment-preference records, cross-verified both ways with ERC-8004 registry ID 11632.
+      A narrow-delegation proof shows the agent's hot key can write only its one permitted record —
+      an out-of-scope write was rejected by the contract.</li>
+    <li>Full integrated loop (plan 3): a second subscription settled end-to-end with the Hedera trigger
+      firing on schedule; payee 20 → 26 USDC.</li>
+  </ul>
+  <h2>Hedera leg (testnet)</h2>
+  <ul>
+    <li>Instalment trigger scheduled on-chain via HSS (HIP-1215), executed at the exact scheduled second:
+      <a href="https://hashscan.io/testnet/schedule/0.0.11730884">schedule 0.0.11730884</a></li>
+    <li>Agent decision audit trail on HCS:
+      <a href="https://hashscan.io/testnet/topic/0.0.11730908">topic 0.0.11730908</a></li>
+    <li>Integrated trigger schedule for plan 3, executed at its scheduled second:
+      <a href="https://hashscan.io/testnet/schedule/0.0.11732492">schedule 0.0.11732492</a></li>
+    <li>Instalment receipts minted as an HTS token (SPRC, "SetPay Instalment Receipt"):
+      <a href="https://hashscan.io/testnet/token/0.0.11732424">token 0.0.11732424</a> —
+      each settled instalment transfers a receipt to the payee.</li>
+  </ul>
+  <p>Guardrail proof: in demo run 2 the agent refused a settlement that would have
+  crossed its daily cap (DAILY_CAP) — the cap is enforced before any broadcast, and
+  every settlement re-checks the ceiling, allowlist, and ENS resolution.</p>
+
+  <h2>Run it yourself</h2>
+  <p>Clone the repo, then from <code>agent/</code>:</p>
+  <p><code>npm install &amp;&amp; npm run cli -- demo</code></p>
+  <p>Tests: agent 121/121, contracts 30/30 (Foundry) — including anti-double-payment and
+  kill-switch cases. Uniswap API feedback from building this is in <code>FEEDBACK.md</code>
+  at the repo root.</p>
+</main>
+</body>
+</html>
